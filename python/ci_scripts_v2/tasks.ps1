@@ -252,6 +252,7 @@ function Invoke-Wheel {
     # cibuildwheel builds on the host here, so the build inherits this environment.
     Set-CibwBuildBase
     Set-MsvcToolset
+    Assert-Nasm
 
     # The repair hook runs inside cibuildwheel's build venv, whose python lacks `wheel` and
     # the engine's deps, so it gets this interpreter and project root by absolute path.
@@ -271,6 +272,27 @@ function Invoke-Wheel {
     # Fatal: a wheel that fails the CA bundle policy must not be uploaded.
     $caFacts = Test-CaBundleWheels $distDir
     try { Write-BuildInfo $buildEnvLines $caFacts } catch { Write-Log "build-info: not recorded (non-fatal): $_" }
+}
+
+# Static boringssl on x64 Windows builds its assembly with nasm, and CMake only finds nasm on
+# PATH. Without it the build fails deep in configure ("No CMAKE_ASM_NASM_COMPILER could be
+# found"), so check up front. The NASM installer's default directory is added when present.
+function Assert-Nasm {
+    if ($env:PYCBC_USE_OPENSSL -eq "ON") { return }
+    if ($env:CIBW_ARCHS -eq "ARM64") { return }
+    $nasm = Get-Command nasm -ErrorAction SilentlyContinue
+    if (-not $nasm) {
+        $dir = Join-Path $env:ProgramFiles "NASM"
+        if (Test-Path (Join-Path $dir "nasm.exe")) {
+            $env:PATH = "$dir;$env:PATH"
+            $nasm = Get-Command nasm -ErrorAction SilentlyContinue
+        }
+    }
+    if (-not $nasm) {
+        Stop-Task "wheel: nasm not found on PATH or in $env:ProgramFiles\NASM; static boringssl needs it to build on x64 Windows"
+    }
+    $ver = (& $nasm.Source -v 2>&1 | Out-String).Trim()
+    Write-Log "wheel: nasm = $($nasm.Source) ($ver)"
 }
 
 # MSVC toolset the cibuildwheel path builds with. v142 is MSVC 14.29: a 14.40+ build links a
