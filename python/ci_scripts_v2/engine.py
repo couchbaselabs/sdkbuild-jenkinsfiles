@@ -1360,6 +1360,8 @@ def _cibw_arch(platform: str, arch: str) -> str:
     """Map abstract platform/arch to a cibuildwheel CIBW_ARCHS value."""
     if platform == "macos":
         return "arm64" if arch in ("arm64", "aarch64") else "x86_64"
+    if platform == "windows":
+        return "ARM64" if arch in ("arm64", "aarch64") else "AMD64"
     # linux / alpine
     return "aarch64" if arch in ("arm64", "aarch64") else "x86_64"
 
@@ -1368,7 +1370,7 @@ def wheel_env(cfg: Config) -> Dict[str, str]:
     """Emit CIBW_* selector knobs for one build unit.
 
     Build-unit dimensions are read from the env the adapter sets per unit:
-      CBCI_BUILD_PLATFORM (linux|alpine|macos), CBCI_BUILD_ARCH (x86_64|arm64),
+      CBCI_BUILD_PLATFORM (linux|alpine|macos|windows), CBCI_BUILD_ARCH (x86_64|arm64),
       CBCI_BUILD_LIBC (manylinux|musllinux), CBCI_PYTHON_VERSION (non-abi3 fan-out).
     Values may contain spaces (multi-pattern CIBW_BUILD), so callers must read
     these LINE-BY-LINE, not via `export $(...)`.

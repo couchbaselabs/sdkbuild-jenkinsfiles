@@ -49,7 +49,7 @@ $CBCI_MANIFEST = @(
 
 # Expected sha256 (lowercase hex). Keep in sync with bootstrap.sh get_expected_hash().
 $CBCI_EXPECTED = @{
-    'engine.py'             = '9d4012cbc34f05a37b87f0e1a32be2188e371a9cac164cb1eeaf16a7b9db166c'
+    'engine.py'             = '5674efe87abdc756d578d66307a1c0e77321385d6d4c41767a52c37d309d01a4'
     'jenkins.py'            = 'edbd13b9171dcf583679e5fd661f4085f0a3ee0df0a8ff51600ddf52369a55f4'
     'gha.py'                = '153320b62d87d252acff5bb0cb693a1ffdb673f406b547826e2bcf8f72038d4e'
     'tasks.sh'              = 'b9a0c80f6218e99c3d616afb8cf3fc6f29735f72a9cf6378676f617bd3f46baf'
