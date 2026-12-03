@@ -240,13 +240,150 @@ function Invoke-Wheel {
     }
 
     # Read project build env (like PYCBC_USE_OPENSSL, PYCBC_BUILD_TYPE)
-    Import-EngineEnvPairs (& $Python $Engine build-env wheel @sdistArgs)
+    $buildEnvLines = & $Python $Engine build-env wheel @sdistArgs
+    if ($LASTEXITCODE -ne 0) { Stop-Task "wheel: build-env wheel failed" }
+    Import-EngineEnvPairs $buildEnvLines
 
     & $Python -m pip install --upgrade pip
-    & $Python -m pip install cibuildwheel
+    $cibw = if ($env:CBCI_CIBUILDWHEEL_VERSION) { "cibuildwheel==$($env:CBCI_CIBUILDWHEEL_VERSION)" } else { "cibuildwheel" }
+    & $Python -m pip install $cibw wheel
+    if ($LASTEXITCODE -ne 0) { Stop-Task "wheel: failed to install build deps" }
+
+    # cibuildwheel builds on the host here, so the build inherits this environment.
+    Set-CibwBuildBase
+    Set-MsvcToolset
+
+    # The repair hook runs inside cibuildwheel's build venv, whose python lacks `wheel` and
+    # the engine's deps, so it gets this interpreter and project root by absolute path.
+    $env:CBCI_PYTHON = (Get-Command $Python).Source
+    $env:CBCI_PROJECT_ROOT = $ProjectRoot
+    $exe = (Get-Process -Id $PID).Path
+    $env:CIBW_REPAIR_WHEEL_COMMAND_WINDOWS =
+        "`"$exe`" -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" _wheel-repair `"{wheel}`" `"{dest_dir}`""
+
+    $distDir = Join-Path $ProjectRoot "wheelhouse\dist"
+    New-Item -ItemType Directory -Force -Path $distDir, (Join-Path $ProjectRoot "wheelhouse\dist_debug") | Out-Null
 
     Write-Log "target = $target"
-    & $Python -m cibuildwheel --output-dir wheelhouse/dist $target
+    & $Python -m cibuildwheel --output-dir $distDir $target
+    if ($LASTEXITCODE -ne 0) { Stop-Task "wheel: cibuildwheel failed" }
+
+    # Fatal: a wheel that fails the CA bundle policy must not be uploaded.
+    $caFacts = Test-CaBundleWheels $distDir
+    try { Write-BuildInfo $buildEnvLines $caFacts } catch { Write-Log "build-info: not recorded (non-fatal): $_" }
+}
+
+# MSVC toolset the cibuildwheel path builds with. v142 is MSVC 14.29: a 14.40+ build links a
+# constexpr std::mutex that crashes at exit against an older msvcp140.dll, which a wheel cannot
+# bundle. CBCI_MSVC_TOOLSET overrides it.
+$MsvcToolsetDefault = "v142"
+
+# Pins the Visual Studio generator, instance and toolset. Left alone, CMake takes the newest
+# Visual Studio and that instance's own toolset. A preset generator is left alone.
+function Set-MsvcToolset {
+    if ($env:PYCBC_CMAKE_SET_GENERATOR -or $env:CMAKE_GENERATOR) {
+        Write-Log "wheel: generator preset, toolset left alone ($($env:PYCBC_CMAKE_SET_GENERATOR)$($env:CMAKE_GENERATOR))"
+        return
+    }
+    $toolset = if ($env:CBCI_MSVC_TOOLSET) { $env:CBCI_MSVC_TOOLSET } else { $MsvcToolsetDefault }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path $vswhere)) { Stop-Task "wheel: vswhere.exe not found at $vswhere" }
+    $props = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+        -property installationPath; & $vswhere -latest -products * `
+        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion)
+    if ($props.Count -lt 2 -or -not $props[0]) { Stop-Task "wheel: vswhere found no Visual Studio with the x64 C++ tools" }
+    $vsInstall = $props[0].Trim()
+    $vsVersion = $props[1].Trim()
+    $generators = @{ "16" = "Visual Studio 16 2019"; "17" = "Visual Studio 17 2022" }
+    $major = $vsVersion.Split('.')[0]
+    if (-not $generators.ContainsKey($major)) { Stop-Task "wheel: no CMake generator known for Visual Studio $vsVersion" }
+
+    # A non-default toolset has its own version file; the instance's default has the bare one.
+    $auxDir = Join-Path $vsInstall "VC\Auxiliary\Build"
+    $verFile = Join-Path $auxDir "Microsoft.VCToolsVersion.$toolset.default.txt"
+    if (-not (Test-Path $verFile)) { $verFile = Join-Path $auxDir "Microsoft.VCToolsVersion.default.txt" }
+    $tools = if (Test-Path $verFile) { (Get-Content $verFile -TotalCount 1).Trim() } else { "" }
+
+    $env:CMAKE_GENERATOR = $generators[$major]
+    $env:CMAKE_GENERATOR_INSTANCE = $vsInstall
+    $env:CMAKE_GENERATOR_TOOLSET = $toolset
+    $env:CBCI_BUILD_VS_VERSION = $vsVersion
+    if ($tools) { $env:CBCI_BUILD_MSVC_TOOLSET = $tools }
+    Write-Log "wheel: CMAKE_GENERATOR=$($env:CMAKE_GENERATOR) toolset=$toolset ($tools) instance=$vsInstall"
+}
+
+# Pins only PYCBC_BUILD_BASE: cibuildwheel builds every interpreter in one run, and setuptools
+# derives a per-interpreter temp.<plat>-<tag> and lib.<plat>-<tag> under it. The base outlives
+# pip's temporary copy of the sdist, so the .pdb files are still there for the repair hook.
+function Set-CibwBuildBase {
+    if ($env:PYCBC_BUILD_BASE -or $env:PYCBC_BUILD_TEMP -or $env:PYCBC_BUILD_LIB) {
+        Write-Log "wheel: PYCBC_BUILD_* preset, left alone (base=$($env:PYCBC_BUILD_BASE))"
+        return
+    }
+    $base = Join-Path $ProjectRoot ".cbci"
+    if (Test-Path $base) { Remove-Item -Recurse -Force $base -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Force -Path $base | Out-Null
+    # Longest derived name: a free-threaded interpreter's temp.win-amd64-cpython-314t.
+    Assert-BuildTempFits (Join-Path $base "temp.win-amd64-cpython-314t")
+    $env:PYCBC_BUILD_BASE = $base
+    Write-Log "wheel: PYCBC_BUILD_BASE=$base"
+}
+
+# CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: moves the extension's .pdb into wheelhouse\dist_debug,
+# enforces the stray gate, and lands the release wheel in cibuildwheel's dest_dir.
+function Invoke-WheelRepairHook([string[]]$hookArgs) {
+    if (@($hookArgs).Count -lt 2) { Stop-Task "_wheel-repair: usage: _wheel-repair <wheel> <dest_dir>" }
+    $debugDir = Join-Path $ProjectRoot "wheelhouse\dist_debug"
+    New-Item -ItemType Directory -Force -Path $hookArgs[1], $debugDir | Out-Null
+    Save-WheelSymbols -wheelPath $hookArgs[0] -distDir $hookArgs[1] -debugDir $debugDir | Out-Null
+}
+
+# Splits one built wheel into the release wheel (in $distDir) and its .pdb (in $debugDir,
+# named after the wheel stem). Returns 1 when symbols were saved, else 0.
+#
+# A .pdb is bound to one exact binary by a signature GUID, and the linker names them all after
+# the CMake target, so left unrenamed every Python version emits the same "_core.pdb" and the
+# last build to land silently overwrites the rest. Two places can hold it:
+# Invoke-WheelSymbolSplit takes the one already inside the wheel, and the search below covers
+# the build tree, which is where a correctly configured build leaves it. Neither finding
+# anything stays non-fatal: the release wheel stands on its own.
+function Save-WheelSymbols($wheelPath, $distDir, $debugDir) {
+    $name = Split-Path -Leaf $wheelPath
+    Write-Log "wheel: release wheel $name"
+    # Also the step that lands the wheel in dist, repacked or copied as needed.
+    $payload = Invoke-WheelSymbolSplit -vpy $Python -wheelPath $wheelPath `
+        -distDir $distDir -debugDir $debugDir
+    if ($payload.SymbolsRecovered) { return 1 }
+
+    # The module name comes from the wheel's own .pyd rather than being hardcoded, so the
+    # match cannot drift if the extension is renamed.
+    $modNames = $payload.ModuleNames
+    if ($modNames.Count -eq 0) {
+        Write-Log "wheel: $name holds no .pyd, no symbols to pair"
+        return 0
+    }
+
+    $pdbRoots = @()
+    if ($env:PYCBC_BUILD_TEMP) { $pdbRoots += $env:PYCBC_BUILD_TEMP }
+    if ($env:PYCBC_BUILD_BASE) { $pdbRoots += $env:PYCBC_BUILD_BASE }
+    $pdbRoots += (Join-Path $ProjectRoot "build")
+    $pdbMatches = @(foreach ($r in ($pdbRoots | Select-Object -Unique)) {
+        if (Test-Path $r) { Get-ChildItem -Path $r -Recurse -Filter *.pdb -ErrorAction SilentlyContinue }
+    }) | Where-Object { $modNames -contains (Get-ModuleToken $_.Name) } |
+        Sort-Object LastWriteTime -Descending
+    $pdbMatches = @($pdbMatches)
+    if ($pdbMatches.Count -eq 0) {
+        Write-Log "wheel: no .pdb matching [$($modNames -join ', ')] for $name"
+        return 0
+    }
+    # Newest wins: under cibuildwheel it is the interpreter that just built.
+    if ($pdbMatches.Count -gt 1) {
+        Write-Log "wheel: $($pdbMatches.Count) candidate .pdb(s) for $name, taking newest"
+    }
+    $destName = [System.IO.Path]::GetFileNameWithoutExtension($name) + ".pdb"
+    Copy-Item $pdbMatches[0].FullName -Destination (Join-Path $debugDir $destName) -Force -ErrorAction SilentlyContinue
+    Write-Log "wheel: symbols $($pdbMatches[0].Name) -> $destName"
+    return 1
 }
 
 # Longest PYCBC_BUILD_TEMP that MSVC can build underneath. Windows caps a path at 260 chars
@@ -601,56 +738,9 @@ function Invoke-WheelNative {
     $wheels = @(Get-ChildItem (Join-Path $bdist "*.whl") -ErrorAction SilentlyContinue)
     if ($wheels.Count -eq 0) { Stop-Task "wheel-native: pip produced no wheel in $bdist" }
 
-    # Collect the SDK's symbols into dist_debug as raw .pdb files, each renamed to the stem of
-    # the wheel it belongs to: a .pdb is bound to one exact binary by a signature GUID, and the
-    # linker names them all after the CMake target, so left unrenamed every Python version
-    # emits the same "_core.pdb" and the last build to land silently overwrites the rest, here
-    # and again in the release upload.
-    #
-    # Two places can hold them. Invoke-WheelSymbolSplit takes the one already inside the wheel
-    # (where a build that redirects its output too broadly puts it); the search below covers
-    # the build tree, which is where a correctly configured build leaves it. Neither finding
-    # anything stays non-fatal: the release wheel stands on its own.
-    $pdbRoots = @()
-    if ($env:PYCBC_BUILD_TEMP) { $pdbRoots += $env:PYCBC_BUILD_TEMP }
-    if ($env:PYCBC_BUILD_BASE) { $pdbRoots += $env:PYCBC_BUILD_BASE }
-    $pdbRoots += (Join-Path $ProjectRoot "build")
-    $pdbFiles = @(foreach ($r in ($pdbRoots | Select-Object -Unique)) {
-        if (Test-Path $r) { Get-ChildItem -Path $r -Recurse -Filter *.pdb -ErrorAction SilentlyContinue }
-    })
-
     $pdbCount = 0
     foreach ($w in $wheels) {
-        Write-Log "wheel-native: release wheel $($w.Name)"
-        # Also the step that lands the wheel in dist, repacked or copied as needed.
-        $payload = Invoke-WheelSymbolSplit -vpy $Python -wheelPath $w.FullName `
-            -distDir $distDir -debugDir $debugDir
-        if ($payload.SymbolsRecovered) {
-            $pdbCount++
-            continue
-        }
-
-        # The module name comes from the wheel's own .pyd rather than being hardcoded, so the
-        # match cannot drift if the extension is renamed.
-        $modNames = $payload.ModuleNames
-        if ($modNames.Count -eq 0) {
-            Write-Log "wheel-native: $($w.Name) holds no .pyd, no symbols to pair"
-            continue
-        }
-
-        $pdbMatches = @($pdbFiles | Where-Object { $modNames -contains (Get-ModuleToken $_.Name) } |
-                     Sort-Object LastWriteTime -Descending)
-        if ($pdbMatches.Count -eq 0) {
-            Write-Log "wheel-native: no .pdb matching [$($modNames -join ', ')] for $($w.Name)"
-            continue
-        }
-        if ($pdbMatches.Count -gt 1) {
-            Write-Log "wheel-native: $($pdbMatches.Count) candidate .pdb(s) for $($w.Name), taking newest"
-        }
-        $destName = [System.IO.Path]::GetFileNameWithoutExtension($w.Name) + ".pdb"
-        Copy-Item $pdbMatches[0].FullName -Destination (Join-Path $debugDir $destName) -Force -ErrorAction SilentlyContinue
-        Write-Log "wheel-native: symbols $($pdbMatches[0].Name) -> $destName"
-        $pdbCount++
+        $pdbCount += Save-WheelSymbols -wheelPath $w.FullName -distDir $distDir -debugDir $debugDir
     }
     Write-Log "wheel-native: collected $pdbCount .pdb file(s) into dist_debug"
 
@@ -1111,12 +1201,17 @@ if ($env:CBCI_LOG_FILE -and -not $env:CBCI_LOG_TEEING -and ($Stage -notlike "_*"
     exit $LASTEXITCODE
 }
 
+# Every stage reads dist\ and wheelhouse\ relative to the project, as tasks.sh does after its
+# `cd "${PROJECT_ROOT}"`. A CI that starts outside the checkout would otherwise miss them.
+Set-Location $ProjectRoot
+
 switch ($Stage) {
     { $_ -in @("display-info", "display_info") } { Invoke-DisplayInfo; break }
     "lint"                                       { Invoke-Lint; break }
     "sdist"                                      { Invoke-Sdist; break }
     "wheel"                                      { Invoke-Wheel; break }
     "wheel-native"                               { Invoke-WheelNative; break }
+    "_wheel-repair"                              { Invoke-WheelRepairHook $Args; break }
     "validate"                                   { Invoke-Validate; break }
     { $_ -in @("test-setup", "test_setup") }     { Invoke-TestSetup; break }
     "test"                                       {
