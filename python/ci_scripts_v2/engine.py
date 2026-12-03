@@ -1206,9 +1206,11 @@ def publish_env(cfg: Config) -> Dict[str, str]:
 
 
 # Per-stage list of build knobs to emit. sdist only needs enough to bake the CPM cache;
-# wheel needs the full set.
+# wheel needs the full set. use_openssl is in both because the SSL backend decides what
+# the bake fetches: setup.py defaults to OpenSSL, which leaves boringssl out of the sdist
+# and makes every boringssl wheel clone it at build time (too deep a path on Windows).
 _STAGE_BUILD_KEYS = {
-    "sdist": ("set_cpm_cache", "build_type", "verbose_makefile"),
+    "sdist": ("set_cpm_cache", "use_openssl", "build_type", "verbose_makefile"),
     "wheel": ("use_openssl", "openssl_version", "build_type", "abi3", "verbose_makefile", "set_cpm_cache"),
 }
 
