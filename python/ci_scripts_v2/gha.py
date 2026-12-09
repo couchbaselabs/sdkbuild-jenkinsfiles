@@ -21,8 +21,7 @@ Everything that is WORK rather than plan goes to `./tasks.sh <stage>` exactly as
 from the Jenkins groovy. This file shapes jobs; it never runs a build or a test.
 
 SCOPE: pure-Python projects (PYCBAC) get `test_unit` / `test_integration`; compiled
-clients (PYCBC) get `build_wheel` / `validate_wheel`. Compiled test stages come with the
-workflow that consumes them. For release builds, run `tasks.sh sdist` in a git checkout
+clients (PYCBC) get `build_wheel` / `validate_wheel` / `test_wheel`. For release builds, run `tasks.sh sdist` in a git checkout
 and set CBCI_IS_RELEASE=true on every release job.
 
 CLI:
@@ -417,30 +416,39 @@ def _check_cell(unit: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _compiled_stages(cfg: engine.Config) -> Dict[str, Any]:
-    """`build_wheel` and `validate_wheel` as `include` lists, each with a has_* flag
-    (an empty matrix is a workflow error).
+    """`build_wheel`, `validate_wheel` and `test_wheel` as `include` lists, each with a
+    has_* flag (an empty matrix is a workflow error).
 
-    Wheel-install validate cells carry `wheel_artifact`, the build cell that made their
-    wheel. alpine validate cells need a musl container, which the workflow supplies.
+    Wheel-install validate and test cells carry `wheel_artifact`, the build cell that made
+    their wheel, so they install that wheel and never one of their own. alpine cells need a
+    musl container, which the workflow supplies. Test cells run against the mock unless the
+    workflow points CBCI_TEST_CLUSTER at a real cluster.
     """
     plan = engine.build_plan(cfg)
     abi3 = bool((cfg.raw.get("build", {}) or {}).get("abi3", False))
     archive_debug = engine.archive_debug_symbols(cfg)
     builds = [_build_cell(u, archive_debug) for u in plan["build"]["units"]]
     by_key = {(c["platform"], c["arch"], c.get("libc"), c.get("python")): c["artifact"] for c in builds}
-    checks = []
-    for u in plan["validate"]["units"]:
-        cell = _check_cell(u)
-        key = (u["platform"], u["arch"], u.get("libc"), None if abi3 else u.get("python"))
-        artifact = by_key.get(key)
-        if artifact is None:
-            _fail(f"validate cell {cell} has no build unit producing its wheel")
-        if u.get("install_type") == "wheel":
-            cell["wheel_artifact"] = artifact
-        checks.append(cell)
+
+    def _paired(units: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        cells = []
+        for u in units:
+            cell = _check_cell(u)
+            key = (u["platform"], u["arch"], u.get("libc"), None if abi3 else u.get("python"))
+            artifact = by_key.get(key)
+            if artifact is None:
+                _fail(f"cell {cell} has no build unit producing its wheel")
+            if u.get("install_type") == "wheel":
+                cell["wheel_artifact"] = artifact
+            cells.append(cell)
+        return cells
+
+    checks = _paired(plan["validate"]["units"])
+    tests = _paired(plan["test"]["units"])
     return {
         "build_wheel": {"include": builds, "has_build_wheel": bool(builds)},
         "validate_wheel": {"include": checks, "has_validate_wheel": bool(checks)},
+        "test_wheel": {"include": tests, "has_test_wheel": bool(tests)},
     }
 
 
