@@ -90,7 +90,7 @@ get_expected_hash() {
         "tasks.ps1")           echo "8d25ce68b1b407452d56f5a69f6f7af6e3ecb0bae835e44e443342ddaee4dbac" ;;
         "auditwheel_patch.py") echo "402f0b8270a7f8acd4790d12cc96257190c1f8209eff2d7d3f450d661d58bef5" ;;
         "ca_bundle_check.py")  echo "088591655371347fe07ce5ea6bc685b620276351b4dd715da0857bb151d4da14" ;;
-        "ci-config.yaml")      echo "bae4ad570a0ed6b7f337942f12cbe4a1b77c7285f15aba43088fe86e48f7559b" ;;
+        "ci-config.yaml")      echo "29348a4a5870e36570962cc892ec7cdc4d21f9ec3f97439c09968711bd1b2cca" ;;
         "ci-config-pycbac.yaml") echo "87fc21eb283c2284d8af948070f8dd6008061b56141d3b883e0a0368883e86bf" ;;
         *)                     echo "" ;;
     esac

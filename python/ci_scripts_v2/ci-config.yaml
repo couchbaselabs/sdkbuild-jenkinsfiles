@@ -129,9 +129,9 @@ test:
     # bounded matrix (a full run flattens every group). SERVER_VERSIONS (Jenkins env) pins
     # an exact list, overriding this resolution entirely, to reproduce a failure.
     server_versions:
-      - ["6.6-release", "7.0-release", "7.1-release"]
-      - ["7.2-release", "7.6-stable"]
-      - ["8.0-stable"]
+      - ["7.2-release", "7.6-release", "7.6-stable"]
+      - ["8.0-release", "8.0-stable"]
+      - ["8.5-stable"]
     version_subset: true
     num_nodes: 3
     ram_quota: 2048
