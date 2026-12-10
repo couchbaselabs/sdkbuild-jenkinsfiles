@@ -151,13 +151,16 @@ test:
       sun: txcouchbase
 
   # Neutral real-cluster spec for integration testing. Jenkins realizes this via
-  # cbdyncluster (jenkins.py integration-tags); GHA will realize it via cbdinocluster
-  # (test.integration.cbdino). Provisioning itself is an adapter concern; this block is
-  # only the shared shape (server-version matrix, topology inputs, bucket setup).
+  # cbdyncluster (jenkins.py integration-tags), GHA via cbdinocluster (gha.py
+  # integration-matrix). Provisioning itself is an adapter concern; this block is only the
+  # shared shape (server-version matrix, topology inputs, bucket setup).
   integration:
-    # Grouped by "era". version_subset picks one per group at random for a broad but
-    # bounded matrix (a full run flattens every group). SERVER_VERSIONS (Jenkins env) pins
-    # an exact list, overriding this resolution entirely, to reproduce a failure.
+    # cb-alias names (<minor>-<channel>), grouped by "era". version_subset picks one per
+    # group at random for a broad but bounded matrix (a full run flattens every group).
+    # SERVER_VERSIONS (Jenkins env) or the server_versions input (GHA) pins an exact list,
+    # overriding this resolution entirely, to reproduce a failure. GHA resolves each name
+    # through cb-alias' products.yml; `-release` is a GA image, other channels need ghcr
+    # access (CBCI_SERVER_CHANNELS=release keeps a repository without it to GA).
     server_versions:
       - ["7.2-release", "7.6-release", "7.6-stable"]
       - ["8.0-release", "8.0-stable"]
@@ -170,13 +173,15 @@ test:
     sample_buckets: ["beer-sample"]
     developer_preview: false
 
-    cbdino:                   # future GHA realization
+    # The pure-Python (PYCBAC) cluster def only; a compiled client's GHA integration takes
+    # its versions from server_versions above.
+    cbdino:
       version: "7.6.6"
       use_load_balancer: false
       use_dns: false
       use_dino_certs: false
 
-  skip_cbdino: true
+  skip_cbdino: false           # gate for GHA's cbdinocluster integration (gha.py)
 
 # --- docs ----------------------------------------------------------------------
 # `auto` builds with the SDK's docgen (`python -m tools.docgen build`: checks the generated

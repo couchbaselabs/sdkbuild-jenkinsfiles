@@ -51,12 +51,12 @@ $CBCI_MANIFEST = @(
 $CBCI_EXPECTED = @{
     'engine.py'             = 'db6f5e4ff1a5065175ea30081be86be0813b1ca2a0b64b4bce9d53252be42ffc'
     'jenkins.py'            = 'edbd13b9171dcf583679e5fd661f4085f0a3ee0df0a8ff51600ddf52369a55f4'
-    'gha.py'                = '5535dad9974e0a5ede106a97737da4ba422724ef9937e64c95b7c1c9d104f3de'
+    'gha.py'                = '90125e373ced25cf706755cdbe83e49d075efca5dc30ff659eca291fb94fa8ad'
     'tasks.sh'              = 'b9a0c80f6218e99c3d616afb8cf3fc6f29735f72a9cf6378676f617bd3f46baf'
     'tasks.ps1'             = '8d25ce68b1b407452d56f5a69f6f7af6e3ecb0bae835e44e443342ddaee4dbac'
     'auditwheel_patch.py'   = '402f0b8270a7f8acd4790d12cc96257190c1f8209eff2d7d3f450d661d58bef5'
     'ca_bundle_check.py'    = '088591655371347fe07ce5ea6bc685b620276351b4dd715da0857bb151d4da14'
-    'ci-config.yaml'        = '4785c20853200a1cf42ad3e986aaa1a746a3a4f133765ab037d3f3dbc4c420cb'
+    'ci-config.yaml'        = '9c2bfd839e54e525c9eba80082aa70b8730f27d4685429d3c99661b9f50d7f9e'
     'ci-config-pycbac.yaml' = '87fc21eb283c2284d8af948070f8dd6008061b56141d3b883e0a0368883e86bf'
 }
 

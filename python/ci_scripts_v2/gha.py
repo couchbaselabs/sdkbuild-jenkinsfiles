@@ -21,7 +21,8 @@ Everything that is WORK rather than plan goes to `./tasks.sh <stage>` exactly as
 from the Jenkins groovy. This file shapes jobs; it never runs a build or a test.
 
 SCOPE: pure-Python projects (PYCBAC) get `test_unit` / `test_integration`; compiled
-clients (PYCBC) get `build_wheel` / `validate_wheel` / `test_wheel`. For release builds, run `tasks.sh sdist` in a git checkout
+clients (PYCBC) get `build_wheel` / `validate_wheel` / `test_wheel`, and `integration-matrix`
+for real-cluster runs. For release builds, run `tasks.sh sdist` in a git checkout
 and set CBCI_IS_RELEASE=true on every release job.
 
 CLI:
@@ -30,6 +31,7 @@ CLI:
     python3 gha.py validate-input <name>    # gate the workflow_dispatch inputs for one workflow
     python3 gha.py cbdino-config <dir>      # write <dir>/cluster_def.yaml for cbdinocluster
     python3 gha.py test-matrix <plan> --api X  # a build run's wheel test cells, each with its test_api
+    python3 gha.py integration-matrix <plan> --products products.yml  # wheel x server x test_api
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import re
 import sys
 from typing import Any, Dict, List, Optional
@@ -468,12 +471,14 @@ def _api_anchor(cells: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def api_matrix(cells: List[Dict[str, Any]], api: str = "",
-                config_path: Optional[str] = None) -> Dict[str, Any]:
+                config_path: Optional[str] = None,
+                anchor: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """The test cells, each with the `test_api` it runs (the cell's CBCI_TEST_API).
 
     Resolved once here, not per cell, so every cell of a `scheduled` run agrees on the day.
     `auto` gates the extra APIs on engine.auto_apis, so a checkout from before the test
-    rewrite gets only default_api. A named API or `all` is honored on any checkout."""
+    rewrite gets only default_api. A named API or `all` is honored on any checkout.
+    `anchor` is the cell that carries the extra APIs in `auto` mode (default: _api_anchor)."""
     cfg = engine.load_config(config_path)
     mode = (api or "auto").strip().lower()
     if mode not in TEST_API_MODES:
@@ -500,7 +505,7 @@ def api_matrix(cells: List[Dict[str, Any]], api: str = "",
 
     include = [dict(c, test_api=a) for a in everywhere for c in cells]
     if cells and anchored:
-        anchor = _api_anchor(cells)
+        anchor = anchor or _api_anchor(cells)
         include += [dict(anchor, test_api=a) for a in anchored]
     return {"include": include, "has_test": bool(include)}
 
@@ -514,6 +519,128 @@ def api_matrix_from_plan(plan_path: str, api: str = "",
     stage = plan.get("test_wheel") or plan.get("validate_wheel") or {}
     cells = [c for c in stage.get("include") or [] if c.get("install_type") == "wheel"]
     return api_matrix(cells, api, config_path)
+
+
+# ---------------------------------------------------------------------------
+# Integration: wheel x server version x test_api, each cell on its own cbdinocluster
+# ---------------------------------------------------------------------------
+
+# A cb-alias name (`<minor>-<channel>`, e.g. 7.6-release, 8.5-stable), and the exact version
+# cbdinocluster takes. A `-release` alias resolves to a GA version from Docker Hub; any other
+# channel resolves to a `<version>-<build>` that only ghcr.io/cb-vanilla serves.
+_SERVER_ALIAS = re.compile(r"^(\d+\.\d+)-([a-z]+)$")
+_SERVER_VERSION = re.compile(r"^\d+\.\d+\.\d+(-\d+)?$")
+
+
+def _split_list(value: Optional[str]) -> List[str]:
+    return [v.strip() for v in (value or "").replace(",", " ").split() if v.strip()]
+
+
+def _version_key(version: str) -> tuple:
+    return tuple(int(p) for p in re.findall(r"\d+", version))
+
+
+def resolve_server_version(name: str, products: Dict[str, Any]) -> str:
+    """An exact version passes through; an alias resolves through cb-alias' products.yml
+    (`couchbase-server.<minor>.<channel>`)."""
+    if _SERVER_VERSION.match(name):
+        return name
+    m = _SERVER_ALIAS.match(name)
+    if not m:
+        _fail(f"server version {name!r} is neither <minor>-<channel> (7.6-release) "
+              f"nor an exact version (8.0.4, 8.5.0-1577)")
+    minor, channel = m.groups()
+    version = ((products.get("couchbase-server") or {}).get(minor) or {}).get(channel)
+    if not version:
+        _fail(f"cb-alias has no couchbase-server {minor} {channel} version")
+    return str(version)
+
+
+def _integration_server_names(spec: Dict[str, Any], pin: List[str], channels: List[str],
+                              rng: random.Random) -> List[str]:
+    """The server names a run tests: the pin as given, else test.integration.server_versions
+    with each group narrowed to `channels` (aliases only) and then, under version_subset, one
+    picked per group. A group the filter empties is dropped."""
+    if pin:
+        return pin
+    names: List[str] = []
+    for group in spec.get("server_versions") or []:
+        kept = [n for n in group
+                if not channels or not _SERVER_ALIAS.match(n) or _SERVER_ALIAS.match(n).group(2) in channels]
+        if not kept:
+            print(f"[integration-matrix] {group}: no {'/'.join(channels)} version, skipped",
+                  file=sys.stderr)
+            continue
+        names.extend([rng.choice(kept)] if spec.get("version_subset", True) else kept)
+    return names
+
+
+def _integration_pythons(cells: List[Dict[str, Any]], pin: List[str],
+                         rng: random.Random) -> List[Dict[str, Any]]:
+    """The wheel cells to test: the pinned pythons, else the oldest or newest at random (a
+    cluster per python is the expensive part, and the ends are where a regression shows)."""
+    if pin:
+        chosen = [c for c in cells if c.get("python") in pin]
+        missing = sorted(set(pin) - {c.get("python") for c in chosen})
+        if missing:
+            _fail(f"the plan has no linux x86_64 wheel cell for python {', '.join(missing)}")
+        return chosen
+    ordered = sorted(cells, key=lambda c: _version_key(str(c.get("python") or "")))
+    return [rng.choice([ordered[0], ordered[-1]])] if len(ordered) > 1 else ordered
+
+
+def integration_matrix(plan_path: str, products_path: str, api: str = "",
+                       server_versions: str = "", python_versions: str = "",
+                       config_path: Optional[str] = None,
+                       rng: Optional[random.Random] = None) -> Dict[str, Any]:
+    """The integration cells for a build run: its linux x86_64 manylinux wheel, crossed with
+    the server versions, each with the `test_api` it runs (api_matrix; `auto` puts the extra
+    APIs on the newest server).
+
+    CBCI_SERVER_CHANNELS (comma list, e.g. `release`) keeps only those cb-alias channels from
+    the config, for a repository that cannot pull ghcr.io/cb-vanilla. `server_versions`
+    replaces the config list for one run and ignores the channel filter."""
+    cfg = engine.load_config(config_path)
+    test = cfg.raw.get("test", {}) or {}
+    rng = rng or random.Random()
+    if test.get("skip_cbdino"):
+        print("[integration-matrix] test.skip_cbdino is set: nothing to run", file=sys.stderr)
+        return {"include": [], "has_test": False}
+
+    with open(plan_path, encoding="utf-8") as fh:
+        plan = json.load(fh)
+    stage = plan.get("test_wheel") or plan.get("validate_wheel") or {}
+    wheels = [c for c in stage.get("include") or []
+              if c.get("install_type") == "wheel" and c.get("platform") == "linux"
+              and c.get("arch") == _GHA_CBDINO_ARCH]
+    if not wheels:
+        _fail(f"{plan_path} has no linux {_GHA_CBDINO_ARCH} wheel cell")
+    wheels = _integration_pythons(wheels, _split_list(python_versions), rng)
+
+    spec = test.get("integration", {}) or {}
+    names = _integration_server_names(spec, _split_list(server_versions),
+                                      _split_list(os.environ.get("CBCI_SERVER_CHANNELS")), rng)
+    if not names:
+        _fail("no server version to test")
+    products = engine._load_yaml(products_path)
+    servers: Dict[str, str] = {}
+    for name in names:
+        servers.setdefault(resolve_server_version(name, products), name)
+    ordered = sorted(servers, key=_version_key)
+    for version in ordered:
+        print(f"[integration-matrix] {servers[version]} -> {version}", file=sys.stderr)
+
+    # Two replicas as Jenkins sets on its bucket, capped by the nodes there are to hold them.
+    cluster = {
+        "num_replicas": min(2, max(0, int(spec.get("num_nodes", 3)) - 1)),
+        "buckets": " ".join(str(b) for b in spec.get("buckets") or ["default"]),
+        "sample_buckets": " ".join(str(b) for b in spec.get("sample_buckets") or []),
+        "developer_preview": bool(spec.get("developer_preview", False)),
+    }
+    cells = [dict(w, os=_GHA_CBDINO_RUNNER, server=servers[v], server_version=v, **cluster)
+             for w in wheels for v in ordered]
+    newest = [c for c in cells if c["server_version"] == ordered[-1]]
+    return api_matrix(cells, api, config_path, anchor=_api_anchor(newest))
 
 
 def matrices(config_path: Optional[str] = None) -> Dict[str, Any]:
@@ -710,13 +837,52 @@ def cbdino_config_yaml(cfg: engine.Config) -> str:
     return "\n".join(lines)
 
 
-def write_cbdino_config(output_dir: str, config_path: Optional[str] = None) -> str:
+# How long cbdinocluster keeps an integration cluster if the job dies before removing it.
+_CBDINO_EXPIRY = "3h"
+
+
+def _server_services(version: str, num_nodes: int) -> List[List[str]]:
+    """Services per node: the same split Jenkins gives cbdyncluster (_cbdyn_topology), so
+    both CIs test the same placement. Nodes past the split repeat its first entry; fewer
+    nodes fold the rest into the last one."""
+    major = _version_key(version)[:2]
+    if major >= (7, 0):
+        split = [["kv", "index", "n1ql"], ["kv", "index", "n1ql", "eventing"],
+                 ["kv", "index", "n1ql", "fts", "cbas"]]
+    else:
+        split = [["kv", "index", "n1ql"], ["kv", "index", "n1ql"],
+                 ["kv", "index", "n1ql", "fts", "cbas"]]
+    n = max(1, num_nodes)
+    nodes = split[:n] + [split[0]] * (n - len(split))
+    for extra in split[n:]:
+        nodes[-1] = nodes[-1] + [s for s in extra if s not in nodes[-1]]
+    return nodes
+
+
+def cbdino_server_def(cfg: engine.Config, version: str) -> str:
+    """The cbdinocluster definition for one integration cell of a compiled client: the
+    test.integration topology on server `version` (exact, see resolve_server_version)."""
+    integration = (cfg.raw.get("test", {}) or {}).get("integration", {}) or {}
+    lines = ["nodes:"]
+    for services in _server_services(version, int(integration.get("num_nodes", 3))):
+        lines += ["  - count: 1", f"    version: {version}", "    services:"]
+        lines += [f"      - {s}" for s in services]
+    lines += ["docker:", f"  kv-memory: {int(integration.get('ram_quota', 2048))}",
+              f"expiry: {_CBDINO_EXPIRY}", ""]
+    return "\n".join(lines)
+
+
+def write_cbdino_config(output_dir: str, config_path: Optional[str] = None,
+                        server_version: str = "") -> str:
     cfg = engine.load_config(config_path)
     if not os.path.isdir(output_dir):
         _fail(f"not a directory: {output_dir}")
+    if server_version and not _SERVER_VERSION.match(server_version):
+        _fail(f"cbdinocluster needs an exact server version, got {server_version!r}")
     target = os.path.join(os.path.abspath(output_dir), "cluster_def.yaml")
     with open(target, "w") as f:
-        f.write(cbdino_config_yaml(cfg))
+        f.write(cbdino_server_def(cfg, server_version) if server_version
+                else cbdino_config_yaml(cfg))
     return target
 
 
@@ -739,11 +905,22 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_cbdino = sub.add_parser("cbdino-config", help="write cluster_def.yaml for cbdinocluster")
     p_cbdino.add_argument("output_dir", help="directory to write cluster_def.yaml into")
+    p_cbdino.add_argument("--server-version", default="",
+                          help="an integration cell's exact server version (compiled client)")
 
     p_tm = sub.add_parser("test-matrix",
                           help="emit a build run's wheel test cells, each with its test_api (JSON)")
     p_tm.add_argument("plan", help="the build run's matrices.json")
     p_tm.add_argument("--api", default="", help=f"one of: {', '.join(TEST_API_MODES)} (blank = auto)")
+
+    p_im = sub.add_parser("integration-matrix",
+                          help="emit a build run's integration cells (wheel x server x test_api, JSON)")
+    p_im.add_argument("plan", help="the build run's matrices.json")
+    p_im.add_argument("--products", required=True, help="cb-alias products.yml")
+    p_im.add_argument("--api", default="", help=f"one of: {', '.join(TEST_API_MODES)} (blank = auto)")
+    p_im.add_argument("--server-versions", default="",
+                      help="aliases or exact versions, replacing test.integration.server_versions")
+    p_im.add_argument("--python-versions", default="", help="pythons to test (blank = oldest or newest)")
 
     args = parser.parse_args(argv)
 
@@ -754,9 +931,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     elif args.cmd == "validate-input":
         validate_input(args.workflow, args.config)
     elif args.cmd == "cbdino-config":
-        print(write_cbdino_config(args.output_dir, args.config))
+        print(write_cbdino_config(args.output_dir, args.config, args.server_version))
     elif args.cmd == "test-matrix":
         print(json.dumps(api_matrix_from_plan(args.plan, args.api, args.config)))
+    elif args.cmd == "integration-matrix":
+        print(json.dumps(integration_matrix(args.plan, args.products, args.api,
+                                            args.server_versions, args.python_versions,
+                                            args.config)))
     else:  # pragma: no cover - argparse enforces
         parser.error(f"unknown command: {args.cmd}")
     return 0
