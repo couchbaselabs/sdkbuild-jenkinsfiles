@@ -49,14 +49,14 @@ $CBCI_MANIFEST = @(
 
 # Expected sha256 (lowercase hex). Keep in sync with bootstrap.sh get_expected_hash().
 $CBCI_EXPECTED = @{
-    'engine.py'             = 'bec0adf81fe895dc7bf9f8e140b2d4cc92eacc42448a6c9ca714dab14081cda1'
+    'engine.py'             = 'db6f5e4ff1a5065175ea30081be86be0813b1ca2a0b64b4bce9d53252be42ffc'
     'jenkins.py'            = 'edbd13b9171dcf583679e5fd661f4085f0a3ee0df0a8ff51600ddf52369a55f4'
-    'gha.py'                = 'e295a5d9cad1a25b2913410d9f569f19a1fc9b90e5500fff6934e8f6c7180117'
+    'gha.py'                = '5535dad9974e0a5ede106a97737da4ba422724ef9937e64c95b7c1c9d104f3de'
     'tasks.sh'              = 'b9a0c80f6218e99c3d616afb8cf3fc6f29735f72a9cf6378676f617bd3f46baf'
     'tasks.ps1'             = '8d25ce68b1b407452d56f5a69f6f7af6e3ecb0bae835e44e443342ddaee4dbac'
     'auditwheel_patch.py'   = '402f0b8270a7f8acd4790d12cc96257190c1f8209eff2d7d3f450d661d58bef5'
     'ca_bundle_check.py'    = '088591655371347fe07ce5ea6bc685b620276351b4dd715da0857bb151d4da14'
-    'ci-config.yaml'        = '29348a4a5870e36570962cc892ec7cdc4d21f9ec3f97439c09968711bd1b2cca'
+    'ci-config.yaml'        = '4785c20853200a1cf42ad3e986aaa1a746a3a4f133765ab037d3f3dbc4c420cb'
     'ci-config-pycbac.yaml' = '87fc21eb283c2284d8af948070f8dd6008061b56141d3b883e0a0368883e86bf'
 }
 

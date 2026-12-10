@@ -29,6 +29,7 @@ CLI:
     python3 gha.py publish-config           # emit the publish plan (JSON) the publish workflow gates on
     python3 gha.py validate-input <name>    # gate the workflow_dispatch inputs for one workflow
     python3 gha.py cbdino-config <dir>      # write <dir>/cluster_def.yaml for cbdinocluster
+    python3 gha.py test-matrix <plan> --api X  # a build run's wheel test cells, each with its test_api
 """
 
 from __future__ import annotations
@@ -452,6 +453,69 @@ def _compiled_stages(cfg: engine.Config) -> Dict[str, Any]:
     }
 
 
+# `auto` (or blank): default_api everywhere plus each other API the checkout allows on one
+# cell. `scheduled`: the day's rotation everywhere. `all`: every API everywhere.
+TEST_API_MODES = ("auto", "scheduled", "all") + engine.TEST_APIS
+
+
+def _api_anchor(cells: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The cell that carries the non-default APIs in `auto` mode: linux x86_64 on its newest
+    python, else the first cell."""
+    def _ver(cell: Dict[str, Any]) -> tuple:
+        return tuple(int(p) for p in re.findall(r"\d+", str(cell.get("python") or "")))
+    linux = [c for c in cells if c.get("platform") == "linux" and c.get("arch") == "x86_64"]
+    return max(linux, key=_ver) if linux else cells[0]
+
+
+def api_matrix(cells: List[Dict[str, Any]], api: str = "",
+                config_path: Optional[str] = None) -> Dict[str, Any]:
+    """The test cells, each with the `test_api` it runs (the cell's CBCI_TEST_API).
+
+    Resolved once here, not per cell, so every cell of a `scheduled` run agrees on the day.
+    `auto` gates the extra APIs on engine.auto_apis, so a checkout from before the test
+    rewrite gets only default_api. A named API or `all` is honored on any checkout."""
+    cfg = engine.load_config(config_path)
+    mode = (api or "auto").strip().lower()
+    if mode not in TEST_API_MODES:
+        _fail(f"invalid test api {api!r} (expected one of: {', '.join(TEST_API_MODES)})")
+    pytest_cfg = engine.pytest_config(cfg)
+    configured = [a for a in engine.TEST_APIS if pytest_cfg.get(f"{a}_cmd")]
+    if not configured:
+        _fail("test.pytest configures no {api}_cmd")
+    default = (pytest_cfg.get("default_api") or "").strip().lower()
+
+    if mode in engine.TEST_APIS:
+        if mode not in configured:
+            _fail(f"test api {mode!r} has no test.pytest.{mode}_cmd")
+        everywhere, anchored = [mode], []
+    elif mode == "all" or not default:
+        everywhere, anchored = configured, []
+    elif mode == "scheduled":
+        allowed = engine.auto_apis(cfg)
+        day_api = engine.scheduled_api(cfg)
+        everywhere, anchored = [day_api if day_api in allowed else allowed[0]], []
+    else:
+        everywhere = [default]
+        anchored = [a for a in engine.auto_apis(cfg) if a != default]
+
+    include = [dict(c, test_api=a) for a in everywhere for c in cells]
+    if cells and anchored:
+        anchor = _api_anchor(cells)
+        include += [dict(anchor, test_api=a) for a in anchored]
+    return {"include": include, "has_test": bool(include)}
+
+
+def api_matrix_from_plan(plan_path: str, api: str = "",
+                          config_path: Optional[str] = None) -> Dict[str, Any]:
+    """api_matrix over a build run's matrices.json: its wheel-install test cells (the
+    validate cells for runs from before test_wheel existed)."""
+    with open(plan_path, encoding="utf-8") as fh:
+        plan = json.load(fh)
+    stage = plan.get("test_wheel") or plan.get("validate_wheel") or {}
+    cells = [c for c in stage.get("include") or [] if c.get("install_type") == "wheel"]
+    return api_matrix(cells, api, config_path)
+
+
 def matrices(config_path: Optional[str] = None) -> Dict[str, Any]:
     """The `stage_matrices` blob the workflows consume, one key per stage."""
     cfg = engine.load_config(config_path)
@@ -676,6 +740,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_cbdino = sub.add_parser("cbdino-config", help="write cluster_def.yaml for cbdinocluster")
     p_cbdino.add_argument("output_dir", help="directory to write cluster_def.yaml into")
 
+    p_tm = sub.add_parser("test-matrix",
+                          help="emit a build run's wheel test cells, each with its test_api (JSON)")
+    p_tm.add_argument("plan", help="the build run's matrices.json")
+    p_tm.add_argument("--api", default="", help=f"one of: {', '.join(TEST_API_MODES)} (blank = auto)")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "matrices":
@@ -686,6 +755,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         validate_input(args.workflow, args.config)
     elif args.cmd == "cbdino-config":
         print(write_cbdino_config(args.output_dir, args.config))
+    elif args.cmd == "test-matrix":
+        print(json.dumps(api_matrix_from_plan(args.plan, args.api, args.config)))
     else:  # pragma: no cover - argparse enforces
         parser.error(f"unknown command: {args.cmd}")
     return 0

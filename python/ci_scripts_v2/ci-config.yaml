@@ -94,9 +94,10 @@ test:
 
   pytest:
     log_level: ""            # SDK log level during tests (trace|debug|info|warning|error|critical); "" = off. Overridden by TEST_LOGGING -> CBCI_TEST_LOG_LEVEL.
-    # Default = couchbase (classic) API only: it's the most widely used, so it gates every build.
-    # acouchbase/txcouchbase are deferred to periodic scheduled runs, driven via
-    # CBCI_TEST_COMMAND / CBCI_TEST_ARGS (see engine.test_cmds) rather than enabled here.
+    # One API per run. CBCI_TEST_API picks it (couchbase|acouchbase|txcouchbase|scheduled);
+    # blank uses default_api. couchbase (classic) is the most widely used, so it gates every
+    # build; acouchbase/txcouchbase run when asked for or when test.schedule names them.
+    default_api: couchbase
     couchbase_cmd: "python -m pytest -m pycbc_couchbase"
     # --reruns/--reruns-delay (pytest-rerunfailures, already a test dep, see
     # PROJECT_TEST_LAYOUT.reqs in engine.py): absorbs per-test timing/network flakiness
@@ -104,6 +105,14 @@ test:
     # a real cluster). A test that still fails after these is treated as a genuine/reported
     # failure, not noise; see scripted-integration-pipeline.groovy's runIntegrationTest.
     couchbase_opts: "-p no:asyncio -v -p no:warnings --reruns 2 --reruns-delay 5"
+    # acouchbase needs the asyncio plugin (pytest_asyncio, session loop scope in the SDK's
+    # pyproject), so it must NOT get -p no:asyncio. txcouchbase installs its own reactor and
+    # needs the SDK conftest's --txcouchbase flag; it sits in the cmd so a layout's opts
+    # override cannot drop it.
+    acouchbase_cmd: "python -m pytest -m pycbc_acouchbase"
+    acouchbase_opts: "-v -p no:warnings --reruns 2 --reruns-delay 5"
+    txcouchbase_cmd: "python -m pytest -m pycbc_txcouchbase --txcouchbase"
+    txcouchbase_opts: "-p no:asyncio -v -p no:warnings --reruns 2 --reruns-delay 5"
 
     # The integration pipeline (CBCI_TEST_STAGE=integration). Each `layouts` entry whose
     # `when_exists` file is in the SDK checkout overlays its keys on the ones above, first
@@ -119,6 +128,27 @@ test:
           couchbase_opts: >-
             --real-server -n 4 --dist loadgroup -v -rs --durations=30
             -k 'not EventingFunctionManagementTests and not (CollectionManagementTests and history_retention)'
+          acouchbase_opts: >-
+            --real-server -n 4 --dist loadgroup -v -rs --durations=30
+            -k 'not EventingFunctionManagementTests and not (CollectionManagementTests and history_retention)'
+          txcouchbase_opts: >-
+            --real-server -n 4 --dist loadgroup -v -rs --durations=30
+            -k 'not EventingFunctionManagementTests and not (CollectionManagementTests and history_retention)'
+
+  # CBCI_TEST_API=scheduled resolves here from the UTC weekday, so a plain cron rotates the
+  # API without per-firing parameters. `engine.py schedule [--date YYYY-MM-DD]` shows a day.
+  # The rotation (and any other API a run picks on its own) needs the rewritten 4.7 test
+  # tree; an older checkout runs default_api unless someone names another API explicitly.
+  schedule:
+    rotate_when_exists: tests/hooks.py
+    api_by_weekday:
+      mon: couchbase
+      tue: acouchbase
+      wed: couchbase
+      thu: acouchbase
+      fri: couchbase
+      sat: acouchbase
+      sun: txcouchbase
 
   # Neutral real-cluster spec for integration testing. Jenkins realizes this via
   # cbdyncluster (jenkins.py integration-tags); GHA will realize it via cbdinocluster

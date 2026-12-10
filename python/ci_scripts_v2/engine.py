@@ -1640,6 +1640,7 @@ def validate_config(cfg: Config) -> tuple:
                     f"build.abi3_floor={floor} is below the lowest supported python "
                     f"({_min_python(pyvers)}), so the wheel advertises a version never tested; "
                     f"consider setting abi3_floor to {_min_python(pyvers)}")
+    errors.extend(_test_api_config_errors(cfg))
     return errors, warnings
 
 
@@ -2134,9 +2135,104 @@ def pytest_layout(pytest_cfg: Dict[str, Any], project_root: Optional[str] = None
     return None
 
 
+TEST_APIS = ("acouchbase", "couchbase", "txcouchbase")
+_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def _utc_today() -> datetime.date:
+    return datetime.datetime.now(datetime.timezone.utc).date()
+
+
+def scheduled_api(cfg: Config, day: Optional[datetime.date] = None) -> str:
+    """The API ci-config `test.schedule.api_by_weekday` names for `day` (default: today, UTC).
+
+    Resolved at run time rather than passed by the trigger, so a plain cron (Jenkins or GHA)
+    gets the rotation without per-firing parameters."""
+    day = day or _utc_today()
+    weekday = _WEEKDAYS[day.weekday()]
+    table = (cfg.raw.get("test", {}).get("schedule", {}) or {}).get("api_by_weekday") or {}
+    api = str(table.get(weekday) or "").strip().lower()
+    if api not in TEST_APIS:
+        print(f"ERROR: test.schedule.api_by_weekday has no valid API for {weekday} ({api!r})",
+              file=sys.stderr)
+        sys.exit(1)
+    return api
+
+
+def auto_apis(cfg: Config, project_root: Optional[str] = None) -> List[str]:
+    """The APIs a run may select on its own (the rotation, a PR's extra API cells).
+
+    Every configured API when the checkout has `test.schedule.rotate_when_exists` (the
+    rewritten test tree), else just default_api: older trees only ever ran the classic API
+    unattended. A project with no default_api (PYCBAC) always gets every configured API."""
+    pytest_cfg = _stage_pytest(cfg, None)
+    configured = [a for a in TEST_APIS if pytest_cfg.get(f"{a}_cmd")]
+    default = str(pytest_cfg.get("default_api") or "").strip().lower()
+    marker = (cfg.raw.get("test", {}).get("schedule", {}) or {}).get("rotate_when_exists")
+    if not default or not marker:
+        return configured
+    root = project_root or os.environ.get("CBCI_PROJECT_ROOT") or os.getcwd()
+    return configured if os.path.exists(os.path.join(root, marker)) else [default]
+
+
+def resolve_test_api(cfg: Config, stage: Optional[str] = None) -> Optional[str]:
+    """The one API this run tests, or None for every API with a `{api}_cmd`.
+
+    CBCI_TEST_API is `couchbase|acouchbase|txcouchbase|scheduled`; blank falls back to
+    `test.pytest.default_api`. A project with no default_api (PYCBAC, whose small suites run
+    both APIs on every build) gets None and keeps running them all."""
+    requested = (os.environ.get("CBCI_TEST_API") or "").strip().lower()
+    if not requested:
+        default = (pytest_config(cfg, stage).get("default_api") or "").strip().lower()
+        if default:
+            print(f"[engine] test api: {default} (default_api)", file=sys.stderr)
+        return default or None
+    if requested == "scheduled":
+        day = _utc_today()
+        weekday = _WEEKDAYS[day.weekday()]
+        api = scheduled_api(cfg, day)
+        allowed = auto_apis(cfg)
+        if api not in allowed:
+            print(f"[engine] test api: {allowed[0]} (scheduled {api} for {weekday}, but this "
+                  f"checkout predates the rotation)", file=sys.stderr)
+            return allowed[0]
+        print(f"[engine] test api: {api} (scheduled, {weekday})", file=sys.stderr)
+        return api
+    if requested not in TEST_APIS:
+        print(f"ERROR: invalid CBCI_TEST_API: {requested!r} "
+              f"(expected one of: {', '.join(TEST_APIS + ('scheduled',))})", file=sys.stderr)
+        sys.exit(1)
+    print(f"[engine] test api: {requested} (CBCI_TEST_API)", file=sys.stderr)
+    return requested
+
+
+def _test_api_config_errors(cfg: Config) -> List[str]:
+    """default_api and every api_by_weekday entry must name an API with a `{api}_cmd`, so a
+    bad rotation fails `validate-config` rather than the night it comes up."""
+    errors: List[str] = []
+    test = cfg.raw.get("test", {}) or {}
+    pytest_cfg = _stage_pytest(cfg, None)
+    default = str(pytest_cfg.get("default_api") or "").strip().lower()
+    if default and not pytest_cfg.get(f"{default}_cmd"):
+        errors.append(f"test.pytest.default_api {default!r} has no test.pytest.{default}_cmd")
+    table = (test.get("schedule", {}) or {}).get("api_by_weekday") or {}
+    for weekday, api in table.items():
+        api = str(api or "").strip().lower()
+        if weekday not in _WEEKDAYS:
+            errors.append(f"test.schedule.api_by_weekday: unknown weekday {weekday!r}")
+        elif not pytest_cfg.get(f"{api}_cmd"):
+            errors.append(f"test.schedule.api_by_weekday.{weekday} {api!r} has no test.pytest.{api}_cmd")
+    missing = [d for d in _WEEKDAYS if d not in table]
+    if table and missing:
+        errors.append(f"test.schedule.api_by_weekday is missing {', '.join(missing)}")
+    return errors
+
+
 def test_cmds(cfg: Config, stage: Optional[str] = None) -> List[str]:
-    """Pytest invocations for the test stage, one per API, from ci-config test.pytest.
-    Each line is `<cmd> <opts>` ready to run (cmd carries the `-m '<markers>'`).
+    """Pytest invocations for the test stage, from ci-config test.pytest. One line for the API
+    resolve_test_api picks, or one per configured API when it picks none. Each line is
+    `<cmd> <opts>` ready to run (cmd carries the `-m '<markers>'`). CBCI_TEST_COMMAND still
+    replaces all of it.
 
     When test logging is on (TEST_LOGGING -> CBCI_TEST_LOG_LEVEL, or ci-config
     test.pytest.log_level), each command is prefixed inline with the SDK's log-level env var
@@ -2169,11 +2265,15 @@ def test_cmds(cfg: Config, stage: Optional[str] = None) -> List[str]:
     layout = pytest_layout(_stage_pytest(cfg, stage))
     if layout:
         print(f"[engine] test layout: {layout['name']} ({layout['when_exists']} present)", file=sys.stderr)
+    api = resolve_test_api(cfg, stage)
+    if api and not pytest_cfg.get(f"{api}_cmd"):
+        print(f"ERROR: test api {api!r} has no test.pytest.{api}_cmd", file=sys.stderr)
+        sys.exit(1)
     cmds: List[str] = []
-    for api in ("acouchbase", "couchbase", "txcouchbase"):
-        cmd = pytest_cfg.get(f"{api}_cmd")
+    for api_name in ((api,) if api else TEST_APIS):
+        cmd = pytest_cfg.get(f"{api_name}_cmd")
         if cmd:
-            opts = pytest_cfg.get(f"{api}_opts", "")
+            opts = pytest_cfg.get(f"{api_name}_opts", "")
             if override_args:
                 opts = f"{opts} {override_args}"
             cmds.append(_decorate(f"{cmd} {opts}".strip()))
@@ -2233,6 +2333,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_cmds.add_argument("--stage", choices=("unit", "integration"), default=None,
                         help="test stage, selecting the matching test.pytest.<stage> overrides")
 
+    p_sched = sub.add_parser("schedule",
+                             help="emit the scheduled test API for a day and this checkout (JSON)")
+    p_sched.add_argument("--date", type=datetime.date.fromisoformat, default=None,
+                         help="YYYY-MM-DD (default: today, UTC)")
+
     p_ini = sub.add_parser("test-config-ini",
                            help="render tests/test_config.ini into an EXISTING directory")
     p_ini.add_argument("output_dir", help="directory to write test_config.ini into")
@@ -2278,6 +2383,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         _emit_lines(wheel_env(cfg))
     elif args.cmd == "test-setup":
         test_setup(cfg, args.output_path)
+    elif args.cmd == "schedule":
+        day = args.date or _utc_today()
+        api = scheduled_api(cfg, day)
+        allowed = auto_apis(cfg)
+        _emit({"date": day.isoformat(), "weekday": _WEEKDAYS[day.weekday()],
+               "api": api if api in allowed else allowed[0], "auto_apis": allowed})
     elif args.cmd == "test-cmds":
         for line in test_cmds(cfg, args.stage):
             print(line)
