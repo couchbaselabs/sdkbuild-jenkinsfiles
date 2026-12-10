@@ -168,6 +168,9 @@ test:
     version_subset: true
     num_nodes: 3
     ram_quota: 2048
+    # cbdinocluster only. Its default FTS quota (250 MB) throttles indexing until no
+    # search index ever holds a document; cbdyncluster sizes FTS itself.
+    fts_quota: 2048
     storage_mode: plasma
     buckets: ["default"]
     sample_buckets: ["beer-sample"]

@@ -867,8 +867,10 @@ def cbdino_server_def(cfg: engine.Config, version: str) -> str:
     for services in _server_services(version, int(integration.get("num_nodes", 3))):
         lines += ["  - count: 1", f"    version: {version}", "    services:"]
         lines += [f"      - {s}" for s in services]
-    lines += ["docker:", f"  kv-memory: {int(integration.get('ram_quota', 2048))}",
-              f"expiry: {_CBDINO_EXPIRY}", ""]
+    lines += ["docker:", f"  kv-memory: {int(integration.get('ram_quota', 2048))}"]
+    if integration.get("fts_quota"):
+        lines.append(f"  fts-memory: {int(integration['fts_quota'])}")
+    lines += [f"expiry: {_CBDINO_EXPIRY}", ""]
     return "\n".join(lines)
 
 
@@ -889,6 +891,74 @@ def write_cbdino_config(output_dir: str, config_path: Optional[str] = None,
 # ---------------------------------------------------------------------------
 # CLI dispatch
 # ---------------------------------------------------------------------------
+
+
+# Failed and errored tests listed in one cell's summary; the rest are only counted.
+_JUNIT_SUMMARY_MAX_ROWS = 100
+
+
+def _md_cell(text: str, limit: int = 200) -> str:
+    """One line of `text`, short enough and escaped for a markdown table cell."""
+    line = " ".join((text or "").split())
+    if len(line) > limit:
+        line = line[:limit - 3] + "..."
+    return line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("|", "\\|")
+
+
+def junit_summary(paths: List[str], title: str) -> str:
+    """Markdown for $GITHUB_STEP_SUMMARY from pytest junit XML: a counts table, then the
+    failed and errored tests in a collapsed list. `paths` are files or directories of
+    *.xml; a cell with no results says so instead of failing the step."""
+    import xml.etree.ElementTree as ET
+
+    files: List[str] = []
+    for path in paths:
+        if os.path.isdir(path):
+            files += sorted(os.path.join(path, f) for f in os.listdir(path) if f.endswith(".xml"))
+        elif os.path.isfile(path):
+            files.append(path)
+    counts = {"tests": 0, "passed": 0, "failed": 0, "errored": 0, "skipped": 0, "xfailed": 0}
+    problems: List[tuple] = []
+    seconds = 0.0
+    for f in files:
+        try:
+            root = ET.parse(f).getroot()
+        except ET.ParseError as exc:
+            problems.append(("unreadable", os.path.basename(f), str(exc)))
+            continue
+        for suite in root.iter("testsuite"):
+            seconds += float(suite.get("time") or 0)
+        for case in root.iter("testcase"):
+            counts["tests"] += 1
+            name = "::".join(p for p in (case.get("classname"), case.get("name")) if p)
+            failure, error, skipped = case.find("failure"), case.find("error"), case.find("skipped")
+            if failure is not None or error is not None:
+                kind, node = ("failed", failure) if failure is not None else ("errored", error)
+                counts[kind] += 1
+                problems.append((kind, name, node.get("message") or (node.text or "")))
+            elif skipped is not None:
+                counts["xfailed" if skipped.get("type") == "pytest.xfail" else "skipped"] += 1
+            else:
+                counts["passed"] += 1
+
+    if not files:
+        return f"#### {title}: no results\n\nNo junit XML was written; see the job log.\n"
+    bad = counts["failed"] + counts["errored"]
+    status = f"FAIL ({bad}/{counts['tests']} failed)" if bad else f"PASS ({counts['tests']} tests)"
+    cols = list(counts)
+    lines = [f"#### {title}: {status}", "",
+             "| " + " | ".join(cols) + " | time |",
+             "|" + "---:|" * (len(cols) + 1),
+             "| " + " | ".join(str(counts[c]) for c in cols) + f" | {seconds:.0f}s |", ""]
+    if problems:
+        lines += ["<details><summary>Failed and errored tests</summary>", "",
+                  "| result | test | message |", "|---|---|---|"]
+        for kind, name, message in problems[:_JUNIT_SUMMARY_MAX_ROWS]:
+            lines.append(f"| {kind} | `{_md_cell(name, 300)}` | {_md_cell(message)} |")
+        if len(problems) > _JUNIT_SUMMARY_MAX_ROWS:
+            lines.append(f"| | {len(problems) - _JUNIT_SUMMARY_MAX_ROWS} more; see the junit artifact | |")
+        lines += ["", "</details>", ""]
+    return "\n".join(lines)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -922,6 +992,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                       help="aliases or exact versions, replacing test.integration.server_versions")
     p_im.add_argument("--python-versions", default="", help="pythons to test (blank = oldest or newest)")
 
+    p_js = sub.add_parser("junit-summary", help="render junit XML as step-summary markdown")
+    p_js.add_argument("paths", nargs="+", help="junit XML files or directories of them")
+    p_js.add_argument("--title", required=True, help="the heading, e.g. the cell name")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "matrices":
@@ -938,6 +1012,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(integration_matrix(args.plan, args.products, args.api,
                                             args.server_versions, args.python_versions,
                                             args.config)))
+    elif args.cmd == "junit-summary":
+        print(junit_summary(args.paths, args.title))
     else:  # pragma: no cover - argparse enforces
         parser.error(f"unknown command: {args.cmd}")
     return 0
