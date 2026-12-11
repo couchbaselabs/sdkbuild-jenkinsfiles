@@ -56,7 +56,7 @@ $CBCI_EXPECTED = @{
     'tasks.ps1'             = '8d25ce68b1b407452d56f5a69f6f7af6e3ecb0bae835e44e443342ddaee4dbac'
     'auditwheel_patch.py'   = '402f0b8270a7f8acd4790d12cc96257190c1f8209eff2d7d3f450d661d58bef5'
     'ca_bundle_check.py'    = '088591655371347fe07ce5ea6bc685b620276351b4dd715da0857bb151d4da14'
-    'ci-config.yaml'        = 'da5f6fc1f33c82c5690296eeb20c28c472e7cb88d22c9b0e60b7a773d712c822'
+    'ci-config.yaml'        = '2c5012f8000a6c90c12a60ee649185ee35549fd5fac4e25b307b3ec6f7335fed'
     'ci-config-pycbac.yaml' = '87fc21eb283c2284d8af948070f8dd6008061b56141d3b883e0a0368883e86bf'
 }
 

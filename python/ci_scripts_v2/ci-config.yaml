@@ -122,18 +122,19 @@ test:
       layouts:
         - name: tests-v2         # PYCBC-1850 test tree
           when_exists: tests/hooks.py
-          # Eventing and collection history retention are left out for now: they slow the
-          # cluster enough that the run times out. They become their own suites once the
-          # SDK marks them.
+          # `*UnitTests` classes need no server and already run in every mock test cell, on
+          # more platforms; here they only add load-sensitive flakes under -n 4. Eventing and
+          # collection history retention are left out for now: they slow the cluster enough
+          # that the run times out. They become their own suites once the SDK marks them.
           couchbase_opts: >-
             --real-server -n 4 --dist loadgroup -v -rs --durations=30
-            -k 'not EventingFunctionManagementTests and not (CollectionManagementTests and history_retention)'
+            -k 'not UnitTests and not EventingFunctionManagementTests and not (CollectionManagementTests and history_retention)'
           acouchbase_opts: >-
             --real-server -n 4 --dist loadgroup -v -rs --durations=30
-            -k 'not EventingFunctionManagementTests and not (CollectionManagementTests and history_retention)'
+            -k 'not UnitTests and not EventingFunctionManagementTests and not (CollectionManagementTests and history_retention)'
           txcouchbase_opts: >-
             --real-server -n 4 --dist loadgroup -v -rs --durations=30
-            -k 'not EventingFunctionManagementTests and not (CollectionManagementTests and history_retention)'
+            -k 'not UnitTests and not EventingFunctionManagementTests and not (CollectionManagementTests and history_retention)'
 
   # CBCI_TEST_API=scheduled resolves here from the UTC weekday, so a plain cron rotates the
   # API without per-firing parameters. `engine.py schedule [--date YYYY-MM-DD]` shows a day.
