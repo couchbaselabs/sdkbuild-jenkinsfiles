@@ -85,7 +85,7 @@ get_expected_hash() {
     case "${name}" in
         "engine.py")           echo "db6f5e4ff1a5065175ea30081be86be0813b1ca2a0b64b4bce9d53252be42ffc" ;;
         "jenkins.py")          echo "edbd13b9171dcf583679e5fd661f4085f0a3ee0df0a8ff51600ddf52369a55f4" ;;
-        "gha.py")              echo "e9a68775b2d65395ba26115c357fd33404f8e382dc22791e626d801a3a51ad0b" ;;
+        "gha.py")              echo "706aa4fea57237efdd70d5f03bd52373d6c00ec25f7951525f2576fb1f875c1d" ;;
         "tasks.sh")            echo "b9a0c80f6218e99c3d616afb8cf3fc6f29735f72a9cf6378676f617bd3f46baf" ;;
         "tasks.ps1")           echo "8d25ce68b1b407452d56f5a69f6f7af6e3ecb0bae835e44e443342ddaee4dbac" ;;
         "auditwheel_patch.py") echo "402f0b8270a7f8acd4790d12cc96257190c1f8209eff2d7d3f450d661d58bef5" ;;

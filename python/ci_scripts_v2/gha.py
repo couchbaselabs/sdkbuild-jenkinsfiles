@@ -419,6 +419,29 @@ def _check_cell(unit: Dict[str, Any]) -> Dict[str, Any]:
     return cell
 
 
+# Hosted macOS runners are scarce: a cell can wait ~20 minutes for one and then be cancelled,
+# which fails the whole build_wheels run. Validate there is a smoke check on the lowest and
+# highest python of each (platform, arch, libc, install_type) group; test cells keep every
+# python. Builds are never trimmed.
+_SMOKE_VALIDATE_PLATFORMS = ("macos",)
+
+
+def _smoke_validate(cells: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop the middle pythons from validate cells on _SMOKE_VALIDATE_PLATFORMS, keeping order."""
+    groups: Dict[tuple, List[str]] = {}
+    for c in cells:
+        if c["platform"] in _SMOKE_VALIDATE_PLATFORMS:
+            key = (c["platform"], c["arch"], c.get("libc"), c.get("install_type"))
+            groups.setdefault(key, []).append(str(c["python"]))
+    keep = {k: {min(v, key=_version_key), max(v, key=_version_key)} for k, v in groups.items()}
+    out = []
+    for c in cells:
+        key = (c["platform"], c["arch"], c.get("libc"), c.get("install_type"))
+        if key not in keep or str(c["python"]) in keep[key]:
+            out.append(c)
+    return out
+
+
 def _compiled_stages(cfg: engine.Config) -> Dict[str, Any]:
     """`build_wheel`, `validate_wheel` and `test_wheel` as `include` lists, each with a
     has_* flag (an empty matrix is a workflow error).
@@ -447,7 +470,7 @@ def _compiled_stages(cfg: engine.Config) -> Dict[str, Any]:
             cells.append(cell)
         return cells
 
-    checks = _paired(plan["validate"]["units"])
+    checks = _smoke_validate(_paired(plan["validate"]["units"]))
     tests = _paired(plan["test"]["units"])
     return {
         "build_wheel": {"include": builds, "has_build_wheel": bool(builds)},
