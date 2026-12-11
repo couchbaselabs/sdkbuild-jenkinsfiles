@@ -121,9 +121,9 @@ function Get-BuiltArtifactPath($vpy) {
 # with CBCI_PACKAGING_INDEX set, the published package of that name from PyPI/Test PyPI.
 # The index branch is what turns `validate` into a release-verify check: it installs by
 # PACKAGE NAME so pip picks the matching wheel off the index itself, which is why nothing
-# here consults CBCI_INSTALL_TYPE or looks in wheelhouse\dist (a verify cell never built
-# anything, and the "No wheel artifact found" it would otherwise die on names the wrong
-# problem). Mirrors _install_built_artifact in tasks.sh; the two must stay in step, since
+# here looks in wheelhouse\dist (a verify cell never built anything, and the "No wheel
+# artifact found" it would otherwise die on names the wrong problem). CBCI_INSTALL_TYPE
+# only picks wheel-only (default) or sdist-only. Mirrors _install_built_artifact in tasks.sh; the two must stay in step, since
 # one release-verify run fans out over both.
 function Install-SdkPackage($vpy) {
     $index = $env:CBCI_PACKAGING_INDEX
@@ -154,8 +154,18 @@ function Install-SdkPackage($vpy) {
         }
         default { Stop-Task "install: unknown CBCI_PACKAGING_INDEX: $index (PYPI|TEST_PYPI)" }
     }
+    # By default wheels only: with no wheel for this platform pip would build the sdist,
+    # which is exactly the degraded install a verify exists to catch. CBCI_INSTALL_TYPE=sdist
+    # is the opt-in reverse, building the published sdist on this host.
+    $itype = "wheel"
+    if (-not [string]::IsNullOrWhiteSpace($env:CBCI_INSTALL_TYPE)) { $itype = $env:CBCI_INSTALL_TYPE.ToLower() }
+    switch ($itype) {
+        "wheel" { $pipArgs += @("--only-binary", $pkg) }
+        "sdist" { $pipArgs += @("--no-binary", $pkg) }
+        default { Stop-Task "install: unknown install_type: $itype (wheel|sdist)" }
+    }
     $pipArgs += $spec
-    Write-Log "index install ($index) = $spec"
+    Write-Log "index install ($index) = $spec ($itype only)"
     if ([string]::IsNullOrWhiteSpace($env:CBCI_VERSION)) {
         & $vpy -m pip install @pipArgs
         return
@@ -188,7 +198,7 @@ function Install-PinnedFromIndex($vpy, $version, $pipArgs) {
         $listed = @($Matches[1] -split ',\s*')
         if ($listed -contains $version) { Stop-Task "install: $version is on the index but no distribution matches this platform" }
         $elapsed = [int]$clock.Elapsed.TotalSeconds
-        if ($elapsed -ge $waitSecs) { Stop-Task "install: the index this agent sees still does not list $version after ${waitSecs}s" }
+        if ($elapsed -ge $waitSecs) { Stop-Task "install: the index this agent sees still lists no installable $version for this platform after ${waitSecs}s (not yet visible here, or not published for it)" }
         Write-Log "install: $version not on this agent's view of the index yet, retrying in ${interval}s (${elapsed}s elapsed)"
         Start-Sleep -Seconds $interval
     }

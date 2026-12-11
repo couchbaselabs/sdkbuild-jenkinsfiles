@@ -1205,6 +1205,31 @@ def publish_env(cfg: Config) -> Dict[str, str]:
     }
 
 
+_RELEASE_VERSION = re.compile(r"^(\d+\.\d+\.\d+)(?:[-.]?(alpha|beta|a|b|rc|dev|post)\.?(\d+))?$")
+_PRE_SHORT = {"alpha": "a", "beta": "b"}
+
+
+def release_version(raw: str) -> str:
+    """The PEP 440 form of a release version, which is also its git tag name.
+
+    `4.8.0-alpha1` -> `4.8.0a1`, `-beta1` -> `b1`, `-rc1` -> `rc1`, `-dev1` -> `.dev1`,
+    `-post1` -> `.post1`. A version already in that form comes back unchanged.
+    """
+    m = _RELEASE_VERSION.match((raw or "").strip())
+    if not m:
+        raise ValueError(f"not a release version: {raw!r} (want x.y.z[-(alpha|beta|rc|dev|post)N])")
+    base, kind, num = m.groups()
+    if not kind:
+        return base
+    kind = _PRE_SHORT.get(kind, kind)
+    return f"{base}.{kind}{num}" if kind in ("dev", "post") else f"{base}{kind}{num}"
+
+
+def is_prerelease(version: str) -> bool:
+    """True for an alpha, beta, rc or dev release; false for x.y.z and x.y.z.postN."""
+    return re.search(r"(a|b|rc|dev)\d+$", release_version(version)) is not None
+
+
 # Per-stage list of build knobs to emit. sdist only needs enough to bake the CPM cache;
 # wheel needs the full set. use_openssl is in both because the SSL backend decides what
 # the bake fetches: setup.py defaults to OpenSSL, which leaves boringssl out of the sdist

@@ -1596,6 +1596,15 @@ _install_built_artifact() {
             TEST_PYPI) src=(-i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple "${pkg}${CBCI_VERSION:+==${CBCI_VERSION}}") ;;
             *) die "install: unknown CBCI_PACKAGING_INDEX: ${index} (PYPI|TEST_PYPI)" ;;
         esac
+        # By default wheels only: with no wheel for this platform pip would build the sdist,
+        # which is exactly the degraded install a verify exists to catch. install_type sdist
+        # is the opt-in reverse, building the published sdist on this host.
+        case "${itype}" in
+            wheel) src=(--only-binary "${pkg}" "${src[@]}") ;;
+            sdist) src=(--no-binary "${pkg}" "${src[@]}") ;;
+            *) die "install: unknown install_type: ${itype} (wheel|sdist)" ;;
+        esac
+        log "  index install (${index_uc}, ${itype} only)"
     else
         local artifact
         case "${itype}" in
@@ -1619,9 +1628,10 @@ _install_built_artifact() {
 # pip install of a pinned release from an index, retried while this agent is served a copy
 # of the index page that predates the release. PyPI's CDN does not refresh every edge at
 # once, so for a few minutes after upload some agents resolve the release and others do not.
-# Retries only when pip's "(from versions: ...)" list lacks $2; a version that is listed
-# but still unmatched (no compatible wheel) fails at once. CBCI_INDEX_WAIT_SECS bounds the
-# wait (default 480, 0 disables). Mirrored by Install-SdkPackage in tasks.ps1.
+# Retries only when pip's "(from versions: ...)" list lacks $2. Under --only-binary that list
+# holds only versions with a wheel for this platform (under --no-binary, with an sdist), so a
+# release missing one also waits out the bound before failing. CBCI_INDEX_WAIT_SECS bounds the wait (default 480, 0
+# disables). Mirrored by Install-PinnedFromIndex in tasks.ps1.
 _pip_install_pinned_from_index() {
     local vpy="$1" version="$2"; shift 2
     local wait_secs="${CBCI_INDEX_WAIT_SECS:-480}" interval=30 start="${SECONDS}" out listed
@@ -1643,7 +1653,7 @@ _pip_install_pinned_from_index() {
         fi
         if (( SECONDS - start >= wait_secs )); then
             rm -f "${out}"
-            die "install: the index this agent sees still does not list ${version} after ${wait_secs}s"
+            die "install: the index this agent sees still lists no installable ${version} for this platform after ${wait_secs}s (not yet visible here, or not published for it)"
         fi
         log "install: ${version} not on this agent's view of the index yet, retrying in ${interval}s ($(( SECONDS - start ))s elapsed)"
         sleep "${interval}"
@@ -1698,6 +1708,9 @@ task_validate() {
     # Per-job fan-out: the adapter sets CBCI_INSTALL_TYPE to run ONE type per Jenkins
     # job; unset (local runs) -> all types from config.
     [[ -n "${CBCI_INSTALL_TYPE:-}" ]] && CBCI_VALIDATE_INSTALL_TYPES="${CBCI_INSTALL_TYPE}"
+    # An index install goes by package name, so the config's install types would only repeat
+    # one install; sdist from an index is opt-in through CBCI_INSTALL_TYPE alone.
+    [[ -n "${CBCI_PACKAGING_INDEX:-}" && -z "${CBCI_INSTALL_TYPE:-}" ]] && CBCI_VALIDATE_INSTALL_TYPES="wheel"
     if [[ "${CBCI_VALIDATE_KV}" == "true" ]]; then
         CBCI_VALIDATE_CAVES_BIN="$(_validate_caves_bin)" || exit 1
         export CBCI_VALIDATE_CAVES_BIN
@@ -2023,6 +2036,32 @@ task_docs() {
 # TWINE_PASSWORD), sourced by the adapter (Jenkins withCredentials, GHA secrets). This task
 # never touches them directly, so it is identically callable from either vendor.
 task_publish() {
+    _publish_check
+    if [[ "${CBCI_PUBLISH_DRY_RUN:-false}" == "true" ]]; then
+        log "publish: CBCI_PUBLISH_DRY_RUN=true, check only, skipping upload"
+        return 0
+    fi
+
+    local repo_url
+    case "$(printf '%s' "${CBCI_PACKAGING_INDEX}" | tr '[:lower:]' '[:upper:]')" in
+        PYPI)      repo_url="https://upload.pypi.org/legacy/" ;;
+        TEST_PYPI) repo_url="https://test.pypi.org/legacy/" ;;
+        *) die "publish: unknown CBCI_PACKAGING_INDEX: ${CBCI_PACKAGING_INDEX} (PYPI|TEST_PYPI)" ;;
+    esac
+    log "publish: uploading ${#PUBLISH_ARTIFACTS[@]} artifact(s) to ${CBCI_PACKAGING_INDEX} package=${CBCI_PUBLISH_PACKAGE}"
+    "${PYTHON}" -m twine upload --repository-url "${repo_url}" "${PUBLISH_ARTIFACTS[@]}"
+    log "publish: done (${CBCI_PACKAGING_INDEX})"
+}
+
+# Every check `publish` makes before it uploads, and nothing else: for an adapter whose
+# upload is its own step (GHA trusted publishing), so the same bytes pass the same gate.
+task_publish_check() {
+    _publish_check
+    log "publish-check: ${#PUBLISH_ARTIFACTS[@]} artifact(s) ready for ${CBCI_PACKAGING_INDEX}"
+}
+
+# Sets PUBLISH_ARTIFACTS and exports the publish-env facts.
+_publish_check() {
     load_project_env
     cd "${PROJECT_ROOT}"
 
@@ -2031,13 +2070,12 @@ task_publish() {
     # shellcheck disable=SC2086,SC2163  # intentional word-split of KEY=VALUE pairs
     export ${out}
 
-    local index="${CBCI_PACKAGING_INDEX:-}"
-    [[ -n "${index}" ]] || die "publish: CBCI_PACKAGING_INDEX must be set (PYPI|TEST_PYPI)"
+    [[ -n "${CBCI_PACKAGING_INDEX:-}" ]] || die "publish: CBCI_PACKAGING_INDEX must be set (PYPI|TEST_PYPI)"
 
-    local -a artifacts=()
-    while IFS= read -r -d '' f; do artifacts+=("${f}"); done \
+    PUBLISH_ARTIFACTS=()
+    while IFS= read -r -d '' f; do PUBLISH_ARTIFACTS+=("${f}"); done \
         < <(find "${PROJECT_ROOT}/dist" -maxdepth 1 \( -name '*.whl' -o -name '*.tar.gz' \) -print0 2>/dev/null | sort -z)
-    [[ ${#artifacts[@]} -gt 0 ]] || die "publish: no dist/*.whl or dist/*.tar.gz found under ${PROJECT_ROOT}/dist (copy/build them first)"
+    [[ ${#PUBLISH_ARTIFACTS[@]} -gt 0 ]] || die "publish: no dist/*.whl or dist/*.tar.gz found under ${PROJECT_ROOT}/dist (copy/build them first)"
 
     # Re-check the exact bytes about to be uploaded, under the CURRENT policy, so a root
     # distrusted after the build was cut still stops the release.
@@ -2046,23 +2084,8 @@ task_publish() {
     fi
 
     "${PYTHON}" -m pip show twine >/dev/null 2>&1 || "${PYTHON}" -m pip install --upgrade twine
-    log "publish: checking ${#artifacts[@]} artifact(s): ${artifacts[*]}"
-    "${PYTHON}" -m twine check "${artifacts[@]}"
-
-    if [[ "${CBCI_PUBLISH_DRY_RUN:-false}" == "true" ]]; then
-        log "publish: CBCI_PUBLISH_DRY_RUN=true, check only, skipping upload"
-        return 0
-    fi
-
-    local repo_url
-    case "$(printf '%s' "${index}" | tr '[:lower:]' '[:upper:]')" in
-        PYPI)      repo_url="https://upload.pypi.org/legacy/" ;;
-        TEST_PYPI) repo_url="https://test.pypi.org/legacy/" ;;
-        *) die "publish: unknown CBCI_PACKAGING_INDEX: ${index} (PYPI|TEST_PYPI)" ;;
-    esac
-    log "publish: uploading ${#artifacts[@]} artifact(s) to ${index} package=${CBCI_PUBLISH_PACKAGE}"
-    "${PYTHON}" -m twine upload --repository-url "${repo_url}" "${artifacts[@]}"
-    log "publish: done (${index})"
+    log "publish: checking ${#PUBLISH_ARTIFACTS[@]} artifact(s): ${PUBLISH_ARTIFACTS[*]}"
+    "${PYTHON}" -m twine check "${PUBLISH_ARTIFACTS[@]}"
 }
 
 # Block until every file under dist/ is listed on the simple index pip reads.
@@ -2176,6 +2199,7 @@ main() {
         test)                      task_test "$@" ;;
         docs)                      task_docs "$@" ;;
         publish)                   task_publish "$@" ;;
+        publish-check)             task_publish_check "$@" ;;
         wait-published)            task_wait_published "$@" ;;
         build-info-pack)           task_build_info_pack "$@" ;;
         # internal cibuildwheel hooks (invoked by cibuildwheel, not the pipeline)

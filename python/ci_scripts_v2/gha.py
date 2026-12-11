@@ -421,8 +421,8 @@ def _check_cell(unit: Dict[str, Any]) -> Dict[str, Any]:
 
 # Hosted macOS runners are scarce: a cell can wait ~20 minutes for one and then be cancelled,
 # which fails the whole build_wheels run. Validate there is a smoke check on the lowest and
-# highest python of each (platform, arch, libc, install_type) group; test cells keep every
-# python. Builds are never trimmed.
+# highest python of each (platform, arch, libc, install_type) group, here and in
+# verify_release; test cells keep every python. Builds are never trimmed.
 _SMOKE_VALIDATE_PLATFORMS = ("macos",)
 
 
@@ -675,6 +675,35 @@ def matrices(config_path: Optional[str] = None) -> Dict[str, Any]:
     return _compiled_stages(cfg)
 
 
+def verify_matrix(config_path: Optional[str] = None) -> Dict[str, Any]:
+    """`verify_release` cells: one per (platform, arch, libc, python) of the validate plan,
+    each installing the PUBLISHED wheel from CBCI_PACKAGING_INDEX through `tasks.sh validate`.
+
+    One install_type per run, CBCI_INSTALL_TYPE: `wheel` (default) installs wheels only,
+    `sdist` builds the published sdist instead. An index install goes by package name, so
+    the validate plan's per-install_type cells would be duplicates. macOS is trimmed to the
+    lowest and highest python, as in build_wheels' validate, so runner scarcity cannot fail
+    a verify.
+    """
+    install_type = (os.environ.get("CBCI_INSTALL_TYPE") or "wheel").strip().lower()
+    if install_type not in ("wheel", "sdist"):
+        _fail(f"verify-matrix: CBCI_INSTALL_TYPE must be wheel or sdist (got {install_type!r})")
+    cfg = engine.load_config(config_path)
+    _check_default_python(cfg)
+    if engine.resolve_project(cfg) in engine.PURE_PYTHON_PROJECTS:
+        _fail("verify-matrix is for compiled projects; a pure-Python project verifies its one wheel")
+    seen: set = set()
+    cells: List[Dict[str, Any]] = []
+    for u in engine.build_plan(cfg)["validate"]["units"]:
+        key = (u["platform"], u["arch"], u.get("libc"), u["python"])
+        if key in seen:
+            continue
+        seen.add(key)
+        cells.append(dict(_check_cell(u), install_type=install_type))
+    cells = _smoke_validate(cells)
+    return {"include": cells, "has_verify": bool(cells)}
+
+
 # ---------------------------------------------------------------------------
 # Publish plan
 # ---------------------------------------------------------------------------
@@ -745,8 +774,22 @@ def publish_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             # where a JSON null renders as the literal "null" and reads as set.
             "set_git_tag": os.environ.get("CBCI_VERSION") or "",
             "tests_run_id": os.environ.get("CBCI_TESTS_RUN_ID") or "",
+            **_release_facts(),
         }
     }
+
+
+def _release_facts() -> Dict[str, Any]:
+    """`release_version` (the PEP 440 form, also the tag name) and `prerelease` for
+    CBCI_VERSION; empty and false when it is unset."""
+    raw = os.environ.get("CBCI_VERSION") or ""
+    if not raw:
+        return {"release_version": "", "prerelease": False}
+    try:
+        return {"release_version": engine.release_version(raw), "prerelease": engine.is_prerelease(raw)}
+    except ValueError as err:
+        _fail(str(err))
+        raise  # unreachable: _fail exits
 
 
 # ---------------------------------------------------------------------------
@@ -755,6 +798,8 @@ def publish_config(config_path: Optional[str] = None) -> Dict[str, Any]:
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc|dev|post)[0-9]+)?$")
+# What is on the index and in the tag name, e.g. 4.8.0rc1. verify_release takes either form.
+_PEP440_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+|\.(dev|post)[0-9]+)?$")
 _PACKAGING_INDEXES = ("PYPI", "TEST_PYPI")
 
 # Which workflows this project's inputs are gated for, per project. Keyed by the workflow's
@@ -778,11 +823,11 @@ def _require_sha() -> None:
         _fail(f"invalid SHA: {sha} (want 40 lowercase hex characters)")
 
 
-def _require_version() -> None:
+def _require_version(allow_pep440: bool = False) -> None:
     version = os.environ.get("CBCI_VERSION") or ""
     if not version:
         _fail("must provide a version (CBCI_VERSION)")
-    if not _VERSION_RE.match(version):
+    if not (_VERSION_RE.match(version) or (allow_pep440 and _PEP440_VERSION_RE.match(version))):
         _fail(f"invalid version: {version}")
 
 
@@ -808,7 +853,7 @@ def validate_input(workflow: str, config_path: Optional[str] = None) -> None:
             _require_sha()
             _require_version()
     elif workflow == _VERIFY_WORKFLOW:
-        _require_version()
+        _require_version(allow_pep440=True)
         _require_sha()
         index = os.environ.get("CBCI_PACKAGING_INDEX") or ""
         if not index:
@@ -992,6 +1037,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sub.add_parser("matrices", help="emit the stage_matrices JSON the workflows consume")
     sub.add_parser("publish-config", help="emit the publish plan (JSON) the publish workflow gates on")
+    sub.add_parser("verify-matrix", help="emit the verify_release cells (JSON)")
+    sub.add_parser("release-version", help="emit CBCI_VERSION's PEP 440 form and prerelease flag (JSON)")
 
     p_validate = sub.add_parser("validate-input", help="gate one workflow's dispatch inputs")
     p_validate.add_argument("workflow", help="the workflow name (${{ github.workflow }})")
@@ -1025,6 +1072,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(matrices(args.config)))
     elif args.cmd == "publish-config":
         print(json.dumps(publish_config(args.config)))
+    elif args.cmd == "verify-matrix":
+        print(json.dumps(verify_matrix(args.config)))
+    elif args.cmd == "release-version":
+        print(json.dumps(_release_facts()))
     elif args.cmd == "validate-input":
         validate_input(args.workflow, args.config)
     elif args.cmd == "cbdino-config":

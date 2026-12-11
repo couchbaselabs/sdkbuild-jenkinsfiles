@@ -83,11 +83,11 @@ get_sha256() {
 get_expected_hash() {
     local name="$1"
     case "${name}" in
-        "engine.py")           echo "db6f5e4ff1a5065175ea30081be86be0813b1ca2a0b64b4bce9d53252be42ffc" ;;
+        "engine.py")           echo "64b4ee1ffa753df6d9599524c4939b75051dd490181e7667b1b37ec177fa06f0" ;;
         "jenkins.py")          echo "edbd13b9171dcf583679e5fd661f4085f0a3ee0df0a8ff51600ddf52369a55f4" ;;
-        "gha.py")              echo "706aa4fea57237efdd70d5f03bd52373d6c00ec25f7951525f2576fb1f875c1d" ;;
-        "tasks.sh")            echo "b9a0c80f6218e99c3d616afb8cf3fc6f29735f72a9cf6378676f617bd3f46baf" ;;
-        "tasks.ps1")           echo "8d25ce68b1b407452d56f5a69f6f7af6e3ecb0bae835e44e443342ddaee4dbac" ;;
+        "gha.py")              echo "985ad1e4c52f4268908333fa5308db4f764fff5c0556f23bc01bc1c1f97a434c" ;;
+        "tasks.sh")            echo "9c837716e070975d114fccb6fca036cb48168bc2948675ccf6261aa27f6b5fbf" ;;
+        "tasks.ps1")           echo "c914ee1fd16437c37060e4bc7780437522c5f15061c67c9d7b72d444382842ed" ;;
         "auditwheel_patch.py") echo "402f0b8270a7f8acd4790d12cc96257190c1f8209eff2d7d3f450d661d58bef5" ;;
         "ca_bundle_check.py")  echo "088591655371347fe07ce5ea6bc685b620276351b4dd715da0857bb151d4da14" ;;
         "ci-config.yaml")      echo "2c5012f8000a6c90c12a60ee649185ee35549fd5fac4e25b307b3ec6f7335fed" ;;
