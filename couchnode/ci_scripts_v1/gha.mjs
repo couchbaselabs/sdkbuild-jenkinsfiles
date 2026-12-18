@@ -21,7 +21,9 @@
 // `tasks.sh prebuild-container`), which is what keeps the binary on the glibc floor (2.17 on
 // x64, 2.26 on arm64; the core checks it after the build).
 // macOS and Windows build on the runner. Validate and test never compile a prebuild, so they
-// run on the runner with the cell's Node.
+// run on the runner with the cell's Node. The exception is alpine validate: setup-node has
+// no musl Node, so those cells run `tasks.sh validate-container` (node:<version>-alpine).
+// Alpine test cells have no container path yet.
 //
 // Electron is not built here yet: its units are dropped with a note on stderr.
 //
@@ -184,7 +186,8 @@ export function matrices(configPath = null) {
   const driver = buildDriverNode(cfg);
   const builds = nodeOnly(plan.build.units, 'build').map((u) => buildCell(u, driver));
   const artifacts = new Set(builds.map((c) => c.artifact));
-  const validate = smokeValidate(nodeOnly(plan.validate.units, 'validate').map((u) => checkCell(u, artifacts)));
+  const validate = smokeValidate(nodeOnly(plan.validate.units, 'validate').map((u) => checkCell(u, artifacts)))
+    .map((c) => ({ ...c, container: c.platform === 'alpine' }));
   const test = nodeOnly(plan.test_unit.units, 'test').map((u) => checkCell(u, artifacts));
 
   return {
