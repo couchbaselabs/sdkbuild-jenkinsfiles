@@ -6,8 +6,10 @@
 # The vendor pipeline invokes:  ./tasks.sh <stage> [args...]
 # Stages are the portable unit; orchestration/parallelism/archiving belong to the
 # vendor. engine.mjs owns config -> plan; jenkins.mjs owns labels; tasks.sh owns
-# "do the work for one unit". There is no `image` stage: couchnode builds NATIVELY
-# on distro-labeled Jenkins agents. See jenkins.mjs's file header.
+# "do the work for one unit". Jenkins builds NATIVELY on distro-labeled agents (see
+# jenkins.mjs's file header). A CI whose Linux hosts are too new for the glibc floor
+# builds with `image` + `prebuild-container` instead, which run the same `prebuild`
+# inside a container.
 #
 # Every stage below is keyed to the real couchnode scripts (scripts/prebuilds.js,
 # scripts/buildPrebuild.js, package.json, test/jcbmock.js, test/harness.js).
@@ -226,6 +228,10 @@ _emit_linux_toolchain() {
     # The MACHINE's arch, not the unit's: an x64 unit on an arm64 host is an emulated build,
     # a different compiler invocation from the same unit on Intel hardware.
     echo "host_arch=$(uname -m)"
+    # Set only by prebuild-container. The base is the ref the image was built FROM, read off
+    # the image's own label, so it names what was used even when the tag has since moved.
+    echo "container_image=${CBCI_BUILD_CONTAINER_IMAGE:-none}"
+    echo "container_base=${CBCI_BUILD_CONTAINER_BASE:-none}"
 }
 
 # Xcode version WITHOUT `xcodebuild -version`, which is the obvious probe and the wrong one:
@@ -825,6 +831,25 @@ _assert_sdist_unpacked() {
     (( ${#missing[@]} == 0 )) || die "prebuild: unpacked the sdist but the tree under ${root} is incomplete: missing ${missing[*]}"
 }
 
+# Fail when a Linux binary needs a newer glibc than CBCI_GLIBC_CEILING (major.minor), the
+# oldest glibc it promises to load on. A no-op when the ceiling is unset, as it is on hosts
+# whose own glibc is the floor (the Jenkins centos7 and Amazon Linux 2 agents).
+_check_glibc_ceiling() {
+    local elf="$1" ceiling="${CBCI_GLIBC_CEILING:-}"
+    [[ -n "${ceiling}" ]] || return 0
+    local out need
+    out="$(readelf -V -W "${elf}" 2>&1)" || die "glibc-ceiling: readelf failed on ${elf}: ${out}"
+    need="$(grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' <<<"${out}" | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)" || true
+    [[ -n "${need}" ]] || die "glibc-ceiling: no GLIBC version references in ${elf}; cannot verify it against ${ceiling}"
+    local top
+    top="$(printf '%s\n%s\n' "${need}" "${ceiling}" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)"
+    if [[ "${top}" != "${ceiling}" ]]; then
+        readelf --dyn-syms -W "${elf}" 2>/dev/null | grep -E "@GLIBC_${need//./\\.}( |\$)" >&2 || true
+        die "glibc-ceiling: ${elf} needs GLIBC_${need}, above the ${ceiling} it must load on (symbols above)"
+    fi
+    log "glibc-ceiling: ${elf} needs GLIBC_${need} (ceiling ${ceiling})"
+}
+
 task_prebuild() {
     cd "${PROJECT_ROOT}"
 
@@ -921,6 +946,7 @@ task_prebuild() {
     local unit_key="${kind}-v${abi}-${node_platform}-${node_arch}-${ssl_suffix}"
 
     task__prebuild_repair "${built}" "${filename}"
+    _check_glibc_ceiling "prebuilds/${filename}.node"
     _ca_bundle_env prebuild
     local ca_facts
     ca_facts="$(_ca_bundle_check_binary "prebuilds/${filename}.node" "${sdist_tgz}")" || exit 1
@@ -928,6 +954,200 @@ task_prebuild() {
     _record_build_info "${unit_key}" "${napi}" "${ca_facts}"
     log "prebuild: release:"; ls -alh prebuilds
     log "prebuild: debug:";   ls -alh prebuildsDebug
+}
+
+# --- image / prebuild-container: the Linux prebuild inside a container ---------
+#
+# A prebuild links against the glibc of the host that compiled it, so it must be built on
+# a host no newer than the oldest glibc it promises to load on. Jenkins has centos7 (x64)
+# and Amazon Linux 2 (arm64) agents for that; hosts that are only new distros (hosted CI
+# runners) build here instead, on the pypa manylinux images:
+#   x64:   manylinux2014  (glibc 2.17, the centos7 floor)
+#   arm64: manylinux_2_28 (glibc 2.28). Not manylinux2014: its arm64 GCC 10 runtime, which
+#          the addon links statically and exports, collides with the libstdc++ that Node 22+
+#          loads and segfaults on require(). The binary still has to load on the 2.26 hosts
+#          (Amazon Linux 2) the Jenkins builds have always covered, so the build is checked
+#          against that ceiling (CBCI_GLIBC_CEILING) rather than trusted to the image.
+# `image` builds the thin image, `prebuild-container` runs the unchanged `prebuild` stage
+# inside it. The image is defined in the heredocs below and built per run, not hosted in a
+# registry. The adapter may name the tag (CBCI_IMAGE); the core owns how it is built.
+
+# Unit dimensions shared by both stages, from the same CBCI_BUILD_* env `prebuild` reads.
+# Sets: _CT_FAMILY, _CT_DOCKER_PLATFORM, _CT_NODE_VERSION, _CT_NODE_ARCH, _CT_BASE, _CT_IMAGE,
+# _CT_GLIBC_CEILING.
+#
+# The pypa images are pinned to a dated tag: `latest` moves the toolchain (GCC and binutils
+# majors) under a build with no change on our side. Bump it deliberately.
+_PYPA_TAG="2026.12.11-1"
+_container_unit() {
+    local stage="$1"
+    local platform="${CBCI_BUILD_PLATFORM:-linux}"
+    case "${platform}" in
+        linux|alpine) ;;
+        *) die "${stage}: ${platform} builds on the host; containers are for linux and alpine only" ;;
+    esac
+
+    local libc="${CBCI_BUILD_LIBC:-}"
+    if [[ -z "${libc}" ]]; then
+        [[ "${platform}" == "alpine" ]] && libc="musllinux" || libc="manylinux"
+    fi
+
+    local arch="${CBCI_BUILD_ARCH:-}" node_arch
+    if [[ -z "${arch}" ]]; then
+        case "$(uname -m)" in arm64|aarch64) arch="arm64" ;; *) arch="x64" ;; esac
+    fi
+    case "${arch}" in
+        x64)   _CT_DOCKER_PLATFORM="linux/amd64"; node_arch="x64" ;;
+        arm64) _CT_DOCKER_PLATFORM="linux/arm64"; node_arch="arm64" ;;
+        *) die "${stage}: unsupported arch: ${arch} (x64|arm64)" ;;
+    esac
+
+    # The image carries the Node that runs npm and cmake-js, and it is the same version the
+    # unit builds against, so one value cannot drift from the other.
+    _CT_NODE_VERSION="${CBCI_BUILD_NODE_VERSION:-}"
+    [[ -n "${_CT_NODE_VERSION}" ]] \
+        || die "${stage}: CBCI_BUILD_NODE_VERSION is not set (the adapter sets it per build unit)"
+
+    # CBCI_BASE_IMAGE replaces the derived base whole, so a digest-pinned ref can reproduce
+    # an old build.
+    case "${libc}" in
+        manylinux)
+            local pypa_arch
+            if [[ "${arch}" == "x64" ]]; then
+                _CT_FAMILY="manylinux2014"; pypa_arch="x86_64"; _CT_GLIBC_CEILING="2.17"
+            else
+                _CT_FAMILY="manylinux_2_28"; pypa_arch="aarch64"; _CT_GLIBC_CEILING="2.26"
+            fi
+            _CT_BASE="${CBCI_BASE_IMAGE:-quay.io/pypa/${_CT_FAMILY}_${pypa_arch}:${_PYPA_TAG}}" ;;
+        musllinux)
+            _CT_FAMILY="alpine"; _CT_GLIBC_CEILING=""
+            _CT_BASE="${CBCI_BASE_IMAGE:-node:${_CT_NODE_VERSION}-alpine}" ;;
+        *) die "${stage}: unsupported libc: ${libc} (manylinux|musllinux)" ;;
+    esac
+    _CT_NODE_ARCH="${node_arch}"
+    _CT_GLIBC_CEILING="${CBCI_GLIBC_CEILING:-${_CT_GLIBC_CEILING}}"
+    _CT_IMAGE="${CBCI_IMAGE:-couchbase/couchnode-ci-${_CT_FAMILY}_${arch}-node${_CT_NODE_VERSION}:local}"
+}
+
+# Emit the Dockerfile for a family on stdout. Quoted heredocs, so every `$` reaches Docker
+# (and the RUN shell) verbatim. The base ref is re-declared after FROM and kept as a label,
+# which is how prebuild-container learns what the image was built from.
+emit_dockerfile() {
+    local family="$1"
+    case "${family}" in
+        manylinux2014|manylinux_2_28)
+            cat <<'DOCKERFILE'
+# Thin manylinux image: stock pypa base + Node + a pinned CMake.
+# Generated by `tasks.sh image`.
+# manylinux2014 is glibc 2.17 (CentOS 7, devtoolset GCC); manylinux_2_28 is glibc 2.28
+# (AlmaLinux 8, gcc-toolset GCC). Node 16 is the newest official Node build that runs on
+# glibc 2.17, which is why the build floor is 16.
+ARG BASE_IMAGE=quay.io/pypa/manylinux2014_x86_64
+FROM ${BASE_IMAGE}
+ARG BASE_IMAGE
+LABEL com.couchbase.cbci.base-image="${BASE_IMAGE}"
+
+# Official nodejs.org tarball, checked against the release's SHASUMS256.txt.
+ARG NODE_VERSION=16.20.2
+ARG NODE_ARCH=x64
+RUN set -eu; \
+    f="node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.gz"; \
+    curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/${f}"; \
+    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" \
+        | grep " ${f}\$" | sha256sum -c -; \
+    tar -xzf "${f}" -C /usr/local --strip-components=1 --no-same-owner; \
+    rm -f "${f}"; \
+    node --version; npm --version
+
+# CMake < 4.0: 4.0 dropped the cmake_minimum_required(<3.5) compat the C++ core's CPM deps
+# still need. pipx's existing cmake venv is removed first, not overwritten: the pypa
+# images hardlink-dedupe venv files, and recreating the venv in place raises SameFileError.
+ARG CMAKE_VERSION=3.31.*
+RUN pipx uninstall cmake || true \
+    && pipx install --force "cmake==${CMAKE_VERSION}" \
+    && cmake --version
+DOCKERFILE
+            ;;
+        alpine)
+            cat <<'DOCKERFILE'
+# Thin Alpine image: the official node:<version>-alpine base + a build toolchain.
+# Generated by `tasks.sh image`. Node is the base's own, so there is no NODE_VERSION here:
+# the base ref names it.
+ARG BASE_IMAGE=node:16.20.2-alpine
+FROM ${BASE_IMAGE}
+ARG BASE_IMAGE
+LABEL com.couchbase.cbci.base-image="${BASE_IMAGE}"
+
+# build-base: gcc, g++, make, musl-dev, binutils. bash, coreutils and findutils: tasks.sh
+# is bash and uses GNU options busybox lacks. cmake comes from Alpine's own repo, as it
+# does on the Jenkins alpine agents.
+RUN apk add --no-cache build-base cmake linux-headers python3 perl git \
+        bash coreutils findutils \
+    && cmake --version && node --version && npm --version
+DOCKERFILE
+            ;;
+        *) die "emit_dockerfile: unsupported family: ${family}" ;;
+    esac
+}
+
+task_image() {
+    _container_unit image
+    # Empty build context: the Dockerfile COPYs nothing, so the SDK checkout is not sent to
+    # the daemon. The Dockerfile itself arrives on stdin.
+    local ctx; ctx="$(mktemp -d)"
+    log "image: building ${_CT_IMAGE} (${_CT_DOCKER_PLATFORM}) from ${_CT_BASE}"
+    emit_dockerfile "${_CT_FAMILY}" | docker build \
+        --platform "${_CT_DOCKER_PLATFORM}" \
+        --build-arg "BASE_IMAGE=${_CT_BASE}" \
+        --build-arg "NODE_VERSION=${_CT_NODE_VERSION}" \
+        --build-arg "NODE_ARCH=${_CT_NODE_ARCH}" \
+        ${CBCI_CMAKE_VERSION:+--build-arg "CMAKE_VERSION=${CBCI_CMAKE_VERSION}"} \
+        -t "${_CT_IMAGE}" -f - "${ctx}"
+    rmdir "${ctx}"
+    log "image: ready: ${_CT_IMAGE}"
+}
+
+# Host-side values that would point at the wrong place inside the container. Everything
+# else named CBCI_* or CN_* is passed through by NAME (docker reads the value from this
+# environment), so no value lands on a command line.
+_CONTAINER_ENV_SKIP=" CBCI_PROJECT_ROOT CBCI_NODE CBCI_NPM CBCI_LOG_FILE CBCI_LOG_TEEING CBCI_DEST CBCI_GLIBC_CEILING "
+
+task_prebuild_container() {
+    _container_unit prebuild-container
+    docker image inspect "${_CT_IMAGE}" >/dev/null 2>&1 \
+        || die "prebuild-container: no image ${_CT_IMAGE} (run the image stage first)"
+
+    # The base ref, off the label `image` wrote. `|| echo` for an image built without it;
+    # `head -1` because a missing key still prints a line.
+    local base=""
+    base="$(docker image inspect \
+        --format '{{ index .Config.Labels "com.couchbase.cbci.base-image" }}' "${_CT_IMAGE}" \
+        2>/dev/null | head -1)" || base=""
+
+    local -a env_args=()
+    local name
+    while IFS= read -r name; do
+        [[ "${_CONTAINER_ENV_SKIP}" == *" ${name} "* ]] && continue
+        env_args+=(-e "${name}")
+    done < <(compgen -e | grep -E '^(CBCI|CN)_' || true)
+
+    # The host's uid owns everything the build writes into the checkout, so later steps
+    # (archiving, cleanup) need no sudo. That uid has no passwd entry or home in the image,
+    # so HOME points at scratch for npm's cache and cmake-js's header download.
+    log "prebuild-container: ${_CT_IMAGE} (${_CT_DOCKER_PLATFORM}), base ${base:-unknown}"
+    docker run --rm \
+        --platform "${_CT_DOCKER_PLATFORM}" \
+        --user "$(id -u):$(id -g)" \
+        -e HOME=/tmp/cbci-home \
+        ${env_args[@]+"${env_args[@]}"} \
+        -e CBCI_PROJECT_ROOT=/work \
+        -e "CBCI_BUILD_CONTAINER_IMAGE=${_CT_IMAGE}" \
+        -e "CBCI_BUILD_CONTAINER_BASE=${base:-unknown}" \
+        -e "CBCI_GLIBC_CEILING=${_CT_GLIBC_CEILING}" \
+        -v "${PROJECT_ROOT}:/work" \
+        -v "${SCRIPT_DIR}:/cbci:ro" \
+        -w /work \
+        "${_CT_IMAGE}" bash /cbci/tasks.sh prebuild
 }
 
 # --- validate: install the BUILT artifact into a clean checkout and smoke it, proving what
@@ -1689,6 +1909,8 @@ main() {
         lint)                      task_lint "$@" ;;
         sdist)                     task_sdist "$@" ;;
         prebuild)                  task_prebuild "$@" ;;
+        image)                     task_image "$@" ;;
+        prebuild-container)        task_prebuild_container "$@" ;;
         validate)                  task_validate "$@" ;;
         test)                      task_test "$@" ;;
         package)                   task_package "$@" ;;

@@ -4,7 +4,7 @@
 #
 # Responsibilities:
 #   1. Pin the CI-core ref (tag/sha) the rest of the manifest is fetched from.
-#   2. Fetch the fixed manifest (engine.mjs, jenkins.mjs, tasks.sh, tasks.ps1,
+#   2. Fetch the fixed manifest (engine.mjs, jenkins.mjs, gha.mjs, tasks.sh, tasks.ps1,
 #      ci-config.yaml, package.json, package-lock.json) at that ref.
 #   3. Verify what was fetched before anything runs.
 #   4. Materialize node_modules. engine.mjs has one pinned runtime dependency, the
@@ -40,6 +40,7 @@ CBCI_DEST="${CBCI_DEST:-.}"
 CBCI_MANIFEST=(
     "engine.mjs"
     "jenkins.mjs"
+    "gha.mjs"
     "tasks.sh"
     "tasks.ps1"
     "ca_bundle_check.mjs"
@@ -74,7 +75,8 @@ get_expected_hash() {
     case "${name}" in
         "engine.mjs")         echo "e29a2095d7421cc763583ce49cdb67115993cfa32cf2384073deb563ac091df6" ;;
         "jenkins.mjs")        echo "d414f0c1e4e0946d865257f153ddf4c3c3d1712bec50049b3321b4e60db3ddfe" ;;
-        "tasks.sh")           echo "6aeedf3c15df0f9190c88ccf00a39c9c702db502620365f7e1ce3543a4849984" ;;
+        "gha.mjs")            echo "3b66958a82e4d7fb6b4c4b05d33d2cbfbc243fdd5a412daa127e6529828ff0ec" ;;
+        "tasks.sh")           echo "00909f20a276c6e15e011bc1f722bdb814df863b91c915180b31fa913361296a" ;;
         "tasks.ps1")          echo "99b9affcc10d9bc1c265dc929918f332e4266688f0b3929f7fa6469f5f60e0f8" ;;
         "ca_bundle_check.mjs") echo "3d4623515c065d711c865154a19a661fddf2e003e17bfebf503eb8dc16359bd9" ;;
         "ci-config.yaml")     echo "c70878bccb1107124093c3be6586c0e00cb7f7f32dd540dd6ba955566f38568e" ;;
