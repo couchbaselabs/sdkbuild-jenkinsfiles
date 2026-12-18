@@ -75,9 +75,9 @@ get_expected_hash() {
     case "${name}" in
         "engine.mjs")         echo "e29a2095d7421cc763583ce49cdb67115993cfa32cf2384073deb563ac091df6" ;;
         "jenkins.mjs")        echo "d414f0c1e4e0946d865257f153ddf4c3c3d1712bec50049b3321b4e60db3ddfe" ;;
-        "gha.mjs")            echo "9b3227c24c636c7aebf0aff52abb3006a4c61caac137bdc7dda7e440e4d67854" ;;
+        "gha.mjs")            echo "08383292098cc831a82997f6acae212ce20f120d8b51a8b8e7b1c77e8d35f200" ;;
         "tasks.sh")           echo "f3bb9b7b2df08d8ff55f40ac367bda1e22db850d4d5ec84d9063c62a90e751a3" ;;
-        "tasks.ps1")          echo "99b9affcc10d9bc1c265dc929918f332e4266688f0b3929f7fa6469f5f60e0f8" ;;
+        "tasks.ps1")          echo "cb07d633247eabcebcafe72e89352a7eb6ba31e501be8a7ad2b089426e4afc74" ;;
         "ca_bundle_check.mjs") echo "3d4623515c065d711c865154a19a661fddf2e003e17bfebf503eb8dc16359bd9" ;;
         "ci-config.yaml")     echo "c70878bccb1107124093c3be6586c0e00cb7f7f32dd540dd6ba955566f38568e" ;;
         "package.json")       echo "723bd7b31c52ee5afc5dcca12b0a4f8c9209ff2d8801ead2355d846eb936206d" ;;

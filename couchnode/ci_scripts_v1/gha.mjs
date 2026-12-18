@@ -28,7 +28,8 @@
 // Electron is not built here yet: its units are dropped with a note on stderr.
 //
 // CLI:
-//     node gha.mjs matrices    # emit the stage_matrices JSON the workflows consume
+//     node gha.mjs matrices                   # emit the stage_matrices JSON the workflows consume
+//     node gha.mjs validate-input <workflow>  # gate one workflow's dispatch inputs
 
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -197,8 +198,37 @@ export function matrices(configPath = null) {
   };
 }
 
+// --- Dispatch inputs ---------------------------------------------------------
+
+// Workflows that can build a release. A release run publishes an exact version from an exact
+// commit, so both are required; any other run takes the HEAD it was given.
+const RELEASE_WORKFLOWS = new Set(['build_prebuilds', 'publish']);
+const SHA_RE = /^[0-9a-f]{40}$/;
+// Same rule as tasks.sh's version stamp, checked here so a bad value fails before the build.
+const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
+
+/** Gate one workflow's dispatch inputs (CBCI_IS_RELEASE, CBCI_SHA, CBCI_VERSION) before
+ * anything else runs. `engine.mjs validate-config` gates the config; this gates the request. */
+export function validateInput(workflow) {
+  if (!RELEASE_WORKFLOWS.has(workflow)) {
+    fail(`invalid workflow: ${workflow} (known: ${[...RELEASE_WORKFLOWS].join(', ')})`);
+  }
+  const isRelease = (process.env.CBCI_IS_RELEASE || '').toLowerCase() === 'true';
+  const sha = process.env.CBCI_SHA || '';
+  const version = process.env.CBCI_VERSION || '';
+  if (isRelease) {
+    if (!sha) fail('a release must provide a SHA (CBCI_SHA)');
+    if (!version) fail('a release must provide a version (CBCI_VERSION)');
+  }
+  if (sha && !SHA_RE.test(sha)) fail(`invalid SHA: ${sha} (want 40 lowercase hex characters)`);
+  if (version && !VERSION_RE.test(version)) {
+    fail(`invalid version: ${version} (want MAJOR.MINOR.PATCH[-prerelease], no leading 'v')`);
+  }
+  return `input OK: workflow=${workflow} is_release=${isRelease} version=${version || '<package.json>'}`;
+}
+
 function usage() {
-  return 'usage: node gha.mjs matrices [--config PATH]';
+  return 'usage: node gha.mjs matrices [--config PATH] | validate-input <workflow>';
 }
 
 export function main(argv = process.argv.slice(2)) {
@@ -212,6 +242,13 @@ export function main(argv = process.argv.slice(2)) {
     switch (cmd) {
       case 'matrices':
         process.stdout.write(`${JSON.stringify(matrices(values.config || null))}\n`);
+        return 0;
+      case 'validate-input':
+        if (!positionals[1]) {
+          process.stderr.write(`${usage()}\n`);
+          return 2;
+        }
+        process.stdout.write(`${validateInput(positionals[1])}\n`);
         return 0;
       default:
         process.stderr.write(`${usage()}\n`);

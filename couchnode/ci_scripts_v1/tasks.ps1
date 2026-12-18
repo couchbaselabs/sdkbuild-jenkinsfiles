@@ -304,6 +304,105 @@ function Assert-BuildPathFits([string]$root) {
     Die $msg
 }
 
+# --- MSVC toolset pin ----------------------------------------------------------
+#
+# boringssl builds link the dynamic CRT (/MD). A binary from MSVC 19.40 or newer crashes
+# (0xC0000005) in a process that loads an older msvcp140.dll, and a prebuild cannot ship its
+# own. A host with only Visual Studio 2022 therefore has to build with an older toolset.
+#
+# cmake-js always passes -G and passes -T only from its own --toolset option, which
+# scripts/prebuilds.js does not forward, and CMake ignores CMAKE_GENERATOR_TOOLSET from the
+# environment whenever -G is given. A toolchain file named by the CMAKE_TOOLCHAIN_FILE
+# environment variable is read regardless, and may set CMAKE_GENERATOR_TOOLSET.
+#
+# CBCI_MSVC_TOOLSET opts in (v142 = MSVC 19.2x). Unset leaves the toolset to whichever
+# Visual Studio cmake-js finds, as on agents that run vcvarsall for an older one.
+$MsvcToolsetCompiler = @{ 'v141' = @(10, 16); 'v142' = @(20, 29); 'v143' = @(30, 99) }
+
+function Set-MsvcToolset {
+    $toolset = $env:CBCI_MSVC_TOOLSET
+    if (-not $toolset) { return }
+    if ($env:OS -ne 'Windows_NT') { return }
+    if ($env:CMAKE_TOOLCHAIN_FILE) {
+        Die "prebuild: CBCI_MSVC_TOOLSET=$toolset and CMAKE_TOOLCHAIN_FILE=$($env:CMAKE_TOOLCHAIN_FILE) are both set; the pin needs its own toolchain file"
+    }
+    if ($env:CN_CMAKE_GENERATOR_PLATFORM -and $env:CN_CMAKE_GENERATOR_PLATFORM -notlike 'Visual Studio*') {
+        Die "prebuild: CBCI_MSVC_TOOLSET applies to a Visual Studio generator, not $($env:CN_CMAKE_GENERATOR_PLATFORM)"
+    }
+    $pf86 = ${env:ProgramFiles(x86)}
+    $vswhere = if ($pf86) { Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe' } else { '' }
+    if ($vswhere -and (Test-Path $vswhere)) {
+        $vsInstall = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+        $vsVersion = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion | Select-Object -First 1)
+        if ($vsInstall) {
+            $verFile = Join-Path $vsInstall "VC\Auxiliary\Build\Microsoft.VCToolsVersion.$toolset.default.txt"
+            if (Test-Path $verFile) {
+                $env:CBCI_BUILD_MSVC_TOOLSET = (Get-Content $verFile -TotalCount 1).Trim()
+            } else {
+                Log "WARNING: prebuild: $verFile not found; is the $toolset toolset installed in $vsInstall?"
+            }
+            $env:CBCI_BUILD_VS_INSTALL = $vsInstall.Trim()
+        }
+        if ($vsVersion) { $env:CBCI_BUILD_VS_VERSION = $vsVersion.Trim() }
+    }
+    $file = Join-Path ([System.IO.Path]::GetTempPath()) "cbci-msvc-$toolset.cmake"
+    Set-Content -Path $file -Value "set(CMAKE_GENERATOR_TOOLSET `"$toolset`")" -Encoding ascii
+    $env:CMAKE_TOOLCHAIN_FILE = $file.Replace('\', '/')
+    Log "prebuild: MSVC toolset pinned to $toolset ($(Or-Unknown $env:CBCI_BUILD_MSVC_TOOLSET)) via CMAKE_TOOLCHAIN_FILE=$($env:CMAKE_TOOLCHAIN_FILE)"
+}
+
+# The compiler that actually ran, read back from the configured tree rather than inferred
+# from what was requested. Sets CBCI_BUILD_MSVC_COMPILER for the build record, and when a
+# toolset was pinned, fails if the compiler is outside that toolset's range.
+function Assert-MsvcCompiler([string]$buildDir) {
+    if ($env:OS -ne 'Windows_NT') { return }
+    $cfg = Get-ChildItem -Path (Join-Path $buildDir 'CMakeFiles') -Filter 'CMakeCXXCompiler.cmake' `
+                         -Recurse -Depth 1 -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    $ver = $null
+    if ($cfg) {
+        $m = Select-String -Path $cfg.FullName -Pattern 'set\(CMAKE_CXX_COMPILER_VERSION "([0-9.]+)"\)' | Select-Object -First 1
+        if ($m) { $ver = $m.Matches[0].Groups[1].Value }
+    }
+    $env:CBCI_BUILD_MSVC_COMPILER = $ver
+    $toolset = $env:CBCI_MSVC_TOOLSET
+    if (-not $toolset) {
+        Log "prebuild: MSVC compiler $(Or-Unknown $ver) (no toolset pin)"
+        return
+    }
+    if (-not $ver) { Die "prebuild: CBCI_MSVC_TOOLSET=$toolset but no CMAKE_CXX_COMPILER_VERSION under $buildDir\CMakeFiles" }
+    if (-not $MsvcToolsetCompiler.ContainsKey($toolset)) {
+        Log "WARNING: prebuild: no compiler range known for $toolset; MSVC compiler $ver not checked"
+        return
+    }
+    $parts = $ver.Split('.')
+    $range = $MsvcToolsetCompiler[$toolset]
+    $minor = [int]$parts[1]
+    if ($parts[0] -ne '19' -or $minor -lt $range[0] -or $minor -gt $range[1]) {
+        Die ("prebuild: built with MSVC $ver, outside $toolset (19.$($range[0]) to 19.$($range[1])). " +
+             "The toolset pin did not take effect, and a binary from MSVC 19.40 or newer crashes " +
+             "against an older msvcp140.dll.")
+    }
+    Log "prebuild: MSVC compiler $ver matches $toolset"
+}
+
+# Static boringssl assembles its x64 sources with NASM, and CMake fails at configure without
+# it. Some hosts install it without putting it on PATH.
+function Assert-Nasm {
+    if ($env:OS -ne 'Windows_NT') { return }
+    if ($env:CN_USE_OPENSSL -eq 'ON') { return }
+    if ((Node-Arch) -ne 'x64') { return }
+    $nasm = Get-Command nasm -ErrorAction SilentlyContinue
+    if (-not $nasm) {
+        $dir = Join-Path $env:ProgramFiles 'NASM'
+        if (Test-Path (Join-Path $dir 'nasm.exe')) {
+            $env:PATH = "$dir;$env:PATH"
+            $nasm = Get-Command nasm -ErrorAction SilentlyContinue
+        }
+    }
+    if (-not $nasm) { Die "prebuild: nasm not found on PATH or in $env:ProgramFiles\NASM; static boringssl needs it on x64" }
+    Log "prebuild: nasm = $($nasm.Source) ($(First-Line $nasm.Source @('-v')))"
+}
+
 # --- build-info: the Windows half of the record tasks.sh writes elsewhere -----
 #
 # Same file format, same unit key, same directory, so build-info-pack (tasks.sh, run on the
@@ -377,6 +476,9 @@ function Emit-WindowsToolchain {
     $sdk = $env:WindowsSDKVersion
     if ($sdk) { $sdk = $sdk.TrimEnd('\') }
     "msvc_toolset=$(First-Set @($env:CBCI_BUILD_MSVC_TOOLSET, $env:VCToolsVersion))"
+    # Read back from the configured tree (Assert-MsvcCompiler), so it names the compiler that
+    # ran even where cl.exe is not on PATH.
+    "msvc_compiler=$(Or-Unknown $env:CBCI_BUILD_MSVC_COMPILER)"
     # Which Visual Studio, spelled out. The toolset above is a directory version (14.29 vs
     # 14.30); this is the number the agent was provisioned by, and the two matter separately
     # because the adapter picks its VS by AGENT NAME.
@@ -660,6 +762,8 @@ function Task-Prebuild {
     }
 
     Assert-BuildPathFits $PROJECT_ROOT
+    Assert-Nasm
+    Set-MsvcToolset
 
     Log "building (npm run prebuild) runtime=$runtime version=$($env:CN_PREBUILD_RUNTIME_VERSION)"
     Invoke-Checked $NPM_BIN @('run', 'prebuild')
@@ -677,6 +781,7 @@ function Task-Prebuild {
         }
     }
     if (-not (Test-Path $built)) { Die "prebuild: expected binary not found: $built" }
+    Assert-MsvcCompiler (Join-Path $PROJECT_ROOT 'build')
 
     $version = Pkg-Version
     $nodePlatform = Node-Platform
